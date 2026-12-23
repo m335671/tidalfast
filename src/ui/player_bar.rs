@@ -813,18 +813,26 @@ fn now_playing_block(
     // leaves it out and its words move to the left.
     let cover_shown = !app.now_playing_view && rules.cover;
     if cover_shown {
+        let url = plugin_cover
+            .as_deref()
+            .or_else(|| app.small_art(now, cover_rect.width()));
+        let style = plugin_dom::playing_cover_style(0);
         super::widgets::playing_cover(
             ui,
             &palette,
             app.backend.art(),
             "player-bar",
-            plugin_cover
-                .as_deref()
-                .or_else(|| app.small_art(now, cover_rect.width())),
+            url,
             cover_rect,
             3.0,
-            plugin_dom::playing_cover_style(0).as_ref(),
+            style.as_ref(),
         );
+        // A cover a theme restyles changes the theme's way.
+        if let Some(url) = url
+            && style.is_none()
+        {
+            super::mod_cover::paint(app, ui, "player-bar", cover_rect, 3.0, url);
+        }
     }
     let song = app.now_playing_item();
     let drag_sense = if song.is_some() {

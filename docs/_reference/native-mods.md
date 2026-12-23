@@ -32,7 +32,7 @@ use mods you trust.
 | `name` | Shown in Settings |
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
 | `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
-| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 10, 0.65 when left out); `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
+| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
 
 To publish a mod, put its folder anywhere that serves files over HTTPS. The
@@ -62,8 +62,9 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 
 ## Cover
 
-The cover hook draws the change from one song's cover to the next in the
-now-playing view, and leans with the cover under the pointer. It runs only
+The cover hook draws the change from one song's cover to the next, in the
+now-playing view, where it leans with the cover under the pointer, and in the
+player bar. It runs only
 during the change: Tidalfast draws its own cover before and after, so `u_mix` 0
 should look like the old cover and 1 like the new one. It does not run with
 reduced motion.
@@ -75,7 +76,8 @@ The names are the backdrop's, except:
 | `u_cover`, `u_previous` | The two covers, sharp |
 | `mod_cover(uv)`, `mod_previous(uv)` | Their colour at `uv` in the cover's box. Use these: a cover that is not square is cropped to it |
 | `u_time` | Seconds since the change began |
-| `u_size` | The cover's size in pixels, not leaning |
+| `u_size` | The cover's size in pixels, not leaning. Its corners are rounded for you |
+| `u_seed` | 0 to 1, always the same for one cover, to vary the effect by song |
 
 ## When a shader fails
 

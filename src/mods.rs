@@ -22,7 +22,7 @@ const MAX_SETTINGS: usize = 64;
 /// Holds the link a mod was installed from; one put there by hand has none.
 const SOURCE_FILE: &str = ".source";
 /// The longest a cover may take to change, in seconds.
-const MAX_TRANSITION: f32 = 10.0;
+const MAX_TRANSITION: f32 = 15.0;
 
 /// What Settings saves of mods, by the mods' folder names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,12 +68,20 @@ pub struct ModSetting {
     pub default: f32,
 }
 
+/// How long one song's cover takes to give way to the next: a number, or the
+/// key of the setting that holds it.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Seconds {
+    Fixed(f32),
+    Setting(String),
+}
+
 /// A part of the app the mod draws.
+#[derive(Clone, Debug, Deserialize)]
 struct HookEntry {
     shader: String,
-    /// Seconds from one song's cover to the next.
-    transition: Option<f32>,
+    transition: Option<Seconds>,
     /// The backdrop's: lay the app's shading for the text over it. A mod that darkens its
     /// own backdrop turns this off.
     #[serde(default = "yes")]
@@ -98,7 +106,7 @@ pub struct Shader {
 #[derive(Debug)]
 pub struct Hook {
     pub shader: Shader,
-    pub transition: Option<f32>,
+    transition: Option<Seconds>,
     pub shade: bool,
     /// Every `u_` name of the mod's settings, in the manifest's order.
     pub uniforms: Vec<String>,
@@ -111,6 +119,21 @@ pub struct Mod {
     pub backdrop: Option<Arc<Hook>>,
     /// The now-playing cover, while it changes.
     pub cover: Option<Arc<Hook>>,
+}
+
+impl Hook {
+    /// How long a change of cover takes, given the settings' `values`; `None`
+    /// for the app's own length.
+    pub fn seconds(&self, values: &[f32]) -> Option<f32> {
+        match self.transition.as_ref()? {
+            Seconds::Fixed(seconds) => Some(*seconds),
+            Seconds::Setting(key) => self
+                .uniforms
+                .iter()
+                .position(|name| name.strip_prefix("u_") == Some(key))
+                .and_then(|at| values.get(at).copied()),
+        }
+    }
 }
 
 impl Mod {
@@ -162,7 +185,7 @@ fn load(dir: &Path) -> Result<Mod, String> {
                 source: read(dir, &entry.shader)?,
                 error: OnceLock::new(),
             },
-            transition: entry.transition,
+            transition: entry.transition.clone(),
             shade: entry.shade,
             uniforms: manifest
                 .settings
@@ -236,14 +259,20 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("mod.json: setting {key:?} has no valid range"));
         }
     }
-    if manifest
-        .hooks()
-        .filter_map(|entry| entry.transition)
-        .any(|seconds| !(0.0..=MAX_TRANSITION).contains(&seconds))
-    {
-        return Err(format!(
-            "mod.json: transition must be 0 to {MAX_TRANSITION} seconds"
-        ));
+    let allowed = 0.0..=MAX_TRANSITION;
+    for transition in manifest.hooks().filter_map(|h| h.transition.as_ref()) {
+        let fits = match transition {
+            Seconds::Fixed(seconds) => allowed.contains(seconds),
+            Seconds::Setting(key) => manifest
+                .settings
+                .iter()
+                .any(|s| s.key == *key && allowed.contains(&s.min) && allowed.contains(&s.max)),
+        };
+        if !fits {
+            return Err(format!(
+                "mod.json: transition must be 0 to {MAX_TRANSITION} seconds, or a setting that is"
+            ));
+        }
     }
     Ok(())
 }
@@ -345,7 +374,9 @@ mod tests {
             ("cover", r#""cover": {"shader": "a.frag", "transition": 3}"#),
             (
                 "both",
-                r#""backdrop": {"shader": "a.frag"}, "cover": {"shader": "a.frag"}"#,
+                r#""backdrop": {"shader": "a.frag"},
+                "cover": {"shader": "a.frag", "transition": "long"},
+                "settings": [{"key": "long", "label": "l", "min": 1, "max": 9, "default": 2}]"#,
             ),
         ] {
             write(&root, id, &format!(r#"{{"api": 1, "name": "x", {parts}}}"#));
@@ -355,9 +386,14 @@ mod tests {
         settings.set_enabled(&mods, "back", true);
         settings.set_enabled(&mods, "cover", true);
         assert_eq!(settings.enabled.len(), 2, "each draws its own part");
-        assert_eq!(settings.cover(&mods).unwrap().0.transition, Some(3.0));
+        let seconds = |settings: &ModSettings| {
+            let (hook, values) = settings.cover(&mods).unwrap();
+            hook.seconds(&values)
+        };
+        assert_eq!(seconds(&settings), Some(3.0));
         settings.set_enabled(&mods, "both", true);
         assert_eq!(settings.enabled.iter().collect::<Vec<_>>(), ["both"]);
+        assert_eq!(seconds(&settings), Some(2.0), "the setting's value");
         settings.set_enabled(&mods, "cover", true);
         assert_eq!(settings.enabled.iter().collect::<Vec<_>>(), ["cover"]);
         assert!(settings.backdrop(&mods).is_none());

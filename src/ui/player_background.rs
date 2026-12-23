@@ -339,7 +339,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
                 .cloned()
                 .map(Texture);
             state.covers.show(texture, now);
-            let seconds = backdrop.transition.unwrap_or(CROSSFADE.seconds);
+            let seconds = backdrop.seconds(&values).unwrap_or(CROSSFADE.seconds);
             let mix = state.covers.part(&ctx, now, seconds);
             fading = mix < 1.0;
             if !fading {
@@ -358,6 +358,8 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
                         cover: cover.id(),
                         previous: previous.id(),
                         fit: [egui::Vec2::splat(1.0); 2],
+                        radius: 0.0,
+                        seed: 0.0,
                         mix,
                         time: state.mod_clock.time,
                         values,

@@ -956,8 +956,7 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
     if let Some(url) = url
         && style.is_none()
     {
-        let key = plugin_cover.as_deref().or(now.art_small.as_deref());
-        super::mod_cover::paint(app, ui, cover, key.unwrap_or(url), url);
+        super::mod_cover::paint(app, ui, "now-playing-view", cover, 0.0, url);
     }
     // What plugins put in the tilting box (after the picture, or at its
     // end) leans with it.

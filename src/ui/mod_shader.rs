@@ -11,7 +11,7 @@ use super::backdrop::{ContextCache, program, shader_header};
 use crate::mods::Hook;
 
 /// The names after `u_` that [`PRELUDE`] and [`VERTEX`] take.
-pub const RESERVED: [&str; 8] = [
+pub const RESERVED: [&str; 10] = [
     "cover",
     "previous",
     "cover_fit",
@@ -20,6 +20,8 @@ pub const RESERVED: [&str; 8] = [
     "time",
     "size",
     "corners",
+    "radius",
+    "seed",
 ];
 
 /// The box, or where its tilt puts its corners, each with its perspective
@@ -42,6 +44,8 @@ uniform sampler2D u_previous;
 uniform float u_mix;
 uniform float u_time;
 uniform vec2 u_size;
+uniform float u_seed;
+uniform float u_radius;
 uniform vec2 u_cover_fit;
 uniform vec2 u_previous_fit;
 in vec2 v_uv;
@@ -51,6 +55,19 @@ vec3 mod_cover(vec2 uv) { return texture(u_cover, (uv - 0.5) * u_cover_fit + 0.5
 vec3 mod_previous(vec2 uv) { return texture(u_previous, (uv - 0.5) * u_previous_fit + 0.5).rgb; }
 ";
 
+/// Goes after it: rounds the corners of a box that has them.
+const EPILOGUE: &str = r"
+#undef main
+void main() {
+    mod_main();
+    if (u_radius > 0.0) {
+        vec2 q = abs(v_uv - 0.5) * u_size - (u_size * 0.5 - u_radius);
+        float edge = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+        o_color *= smoothstep(0.75, -0.75, edge);
+    }
+}
+";
+
 /// What a shader is told for one frame.
 pub struct Frame {
     pub cover: egui::TextureId,
@@ -58,6 +75,10 @@ pub struct Frame {
     pub previous: egui::TextureId,
     /// The part of each, `cover` first, that shows in the box.
     pub fit: [Vec2; 2],
+    /// The box's corners, in points.
+    pub radius: f32,
+    /// 0 to 1, always the same for one cover.
+    pub seed: f32,
     /// How far `cover` has come in, 0 to 1 at a steady pace.
     pub mix: f32,
     /// The hook's clock, in seconds.
@@ -106,7 +127,8 @@ pub fn shape(
         // context current; egui_glow sets again every state it changes.
         unsafe {
             let size = rect.size() * info.pixels_per_point;
-            draw(painter, &hook, &frame, &strip, size);
+            let radius = frame.radius * info.pixels_per_point;
+            draw(painter, &hook, &frame, &strip, size, radius);
         };
     });
     egui::Shape::Callback(egui::PaintCallback {
@@ -121,7 +143,10 @@ fn source(hook: &Hook) -> String {
         .iter()
         .map(|name| format!("uniform float {name};\n"))
         .collect();
-    format!("{PRELUDE}{settings}#line 1\n{}", hook.shader.source)
+    format!(
+        "{PRELUDE}{settings}#define main mod_main\n#line 1\n{}\n{EPILOGUE}",
+        hook.shader.source
+    )
 }
 
 unsafe fn draw(
@@ -130,6 +155,7 @@ unsafe fn draw(
     frame: &Frame,
     corners: &[f32],
     size: Vec2,
+    radius: f32,
 ) {
     let gl = painter.gl();
     let (Some(cover), Some(previous)) = (
@@ -196,6 +222,8 @@ unsafe fn draw(
             gl.uniform_2_f32(at(name).as_ref(), fit.x, fit.y);
         }
         gl.uniform_1_f32(at("u_mix").as_ref(), frame.mix);
+        gl.uniform_1_f32(at("u_radius").as_ref(), radius);
+        gl.uniform_1_f32(at("u_seed").as_ref(), frame.seed);
         gl.uniform_1_f32(at("u_time").as_ref(), frame.time);
         for (name, value) in hook.uniforms.iter().zip(&frame.values) {
             gl.uniform_1_f32(at(name).as_ref(), *value);
