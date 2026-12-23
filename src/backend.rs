@@ -891,6 +891,9 @@ pub enum Command {
     AutoEqIndex,
     /// A headphone's correction from AutoEQ.
     AutoEqProfile(crate::eq::autoeq::Headphone),
+    /// Install or update a mod from its link; answered by
+    /// [`Event::ModInstalled`].
+    InstallMod(String),
     /// A track's credits for the now-playing view; answered by
     /// [`Event::Credits`].
     Credits {
@@ -1025,6 +1028,8 @@ pub enum Event {
         result: Result<Option<crate::lyrics::Lyrics>, String>,
     },
     AutoEqIndex(Result<Vec<crate::eq::autoeq::Headphone>, String>),
+    /// The installed mod's name.
+    ModInstalled(Result<String, String>),
     AutoEqProfile {
         headphone: crate::eq::autoeq::Headphone,
         result: Result<String, String>,
@@ -2161,6 +2166,7 @@ impl Worker {
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
                 Command::AutoEqIndex => self.fetch_autoeq_index(),
+                Command::InstallMod(link) => self.install_mod(link),
                 Command::AutoEqProfile(headphone) => self.fetch_autoeq_profile(headphone),
                 Command::Credits { uri, id } => self.fetch_credits(uri, id),
                 Command::TrackCredits { uri, serial, id } => {
@@ -3118,6 +3124,18 @@ impl Worker {
                 Err(error) => Err(error),
             };
             Event::AutoEqProfile { headphone, result }
+        });
+    }
+
+    fn install_mod(&self, link: String) {
+        let http = self.http.client();
+        let dir = self.dirs.mods_dir();
+        self.spawn_event(async move {
+            let install = async {
+                let link = crate::mods::install::Link::parse(&link)?;
+                crate::mods::install::install(&http?, &dir, &link).await
+            };
+            Event::ModInstalled(install.await)
         });
     }
 

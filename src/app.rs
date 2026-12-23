@@ -658,6 +658,7 @@ pub struct App {
     pub lyrics_backdrop: crate::images::LyricsBackdrop,
     /// The native mods found in the mods folder, on or off.
     pub mods: Vec<crate::mods::Found>,
+    pub mod_install: crate::model::ModInstall,
     pub softened_covers: crate::images::SoftenedCovers,
     /// The track the lyrics below are for.
     pub lyrics_uri: Option<String>,
@@ -1136,6 +1137,7 @@ impl App {
         let palette = Palette::dark();
         let mut app = Self {
             mods: crate::mods::scan(&dirs.mods_dir()),
+            mod_install: crate::model::ModInstall::default(),
             dirs,
             settings,
             applied_proxy,
@@ -2512,6 +2514,19 @@ impl App {
                     result,
                 } => self.handle_proxy_applied(request, config, result),
                 Event::Error(message) => self.toast_error(message),
+                Event::ModInstalled(result) => {
+                    self.mod_install.busy = false;
+                    match result {
+                        Ok(name) => {
+                            self.mod_install = crate::model::ModInstall::default();
+                            self.mods = crate::mods::scan(&self.dirs.mods_dir());
+                            self.toast(
+                                gettext(self.locale, "Installed {name}").replace("{name}", &name),
+                            );
+                        }
+                        Err(error) => self.mod_install.error = Some(error),
+                    }
+                }
                 Event::AutoEqIndex(result) => {
                     self.eq_ui.busy = false;
                     match result {
@@ -12966,6 +12981,29 @@ impl App {
                 self.apply_autostart();
             }
             Action::ReloadMods => self.mods = crate::mods::scan(&self.dirs.mods_dir()),
+            Action::InstallMod(link) => {
+                self.mod_install.busy = true;
+                self.mod_install.error = None;
+                self.backend.send(crate::backend::Command::InstallMod(link));
+            }
+            Action::RemoveMod(id) => {
+                let dir = self.dirs.mods_dir();
+                // One put there by hand may be its author's only copy.
+                let installed = self
+                    .mods
+                    .iter()
+                    .any(|entry| entry.id == id && entry.source.is_some());
+                if installed {
+                    match std::fs::remove_dir_all(dir.join(&id)) {
+                        Ok(()) => {
+                            self.settings.mods.forget(&id);
+                            self.actions.push(Action::SettingsChanged);
+                        }
+                        Err(error) => self.toast_error(error.to_string()),
+                    }
+                    self.mods = crate::mods::scan(&dir);
+                }
+            }
             Action::OpenModsFolder => {
                 let dir = self.dirs.mods_dir();
                 if let Err(error) =
@@ -24133,6 +24171,36 @@ mod tests {
         );
         app.local_ready = true;
         app
+    }
+
+    /// Remove deletes a mod installed from a link and forgets it; one put in
+    /// the folder by hand stays.
+    #[test]
+    fn remove_deletes_only_a_mod_installed_from_a_link() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let dir = app.dirs.mods_dir();
+        for id in ["linked", "mine"] {
+            std::fs::create_dir_all(dir.join(id)).unwrap();
+            std::fs::write(dir.join(id).join("mod.json"), r#"{"api": 1, "name": "x"}"#).unwrap();
+        }
+        std::fs::write(
+            dir.join("linked/.source"),
+            "https://example.com/linked/mod.json",
+        )
+        .unwrap();
+        app.apply(Action::ReloadMods, &ctx);
+        for id in ["linked", "mine"] {
+            app.settings.mods.set_enabled(&app.mods, id, true);
+            app.apply(Action::RemoveMod(id.into()), &ctx);
+        }
+        assert_eq!(app.mods.iter().map(|m| &m.id).collect::<Vec<_>>(), ["mine"]);
+        assert!(dir.join("mine/mod.json").exists());
+        assert_eq!(
+            app.settings.mods.enabled.iter().collect::<Vec<_>>(),
+            ["mine"]
+        );
+        app.backend.shutdown();
     }
 
     /// Add to playlist's Recent keeps what the owner added to: every way

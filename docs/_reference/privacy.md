@@ -66,6 +66,9 @@ Tidalfast connects only to the services below.
   the equalizer, Tidalfast downloads the AutoEQ project's headphone list from
   GitHub's file host (`raw.githubusercontent.com`) and keeps it for a week;
   picking a headphone downloads its profile. Nothing about you is sent.
+- **Native mods (on request).** When you install or update a mod from a link,
+  Tidalfast downloads its `mod.json` and the files it names from that link's
+  server. Mods themselves cannot use the network.
 - **Update host.** Builds that include an update channel ask
   files.devalt.cloud about once a day for the latest release of the chosen
   channel, sending the app's version in the user agent and the build's

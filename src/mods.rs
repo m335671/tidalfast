@@ -1,9 +1,11 @@
-//! Native mods: folders the user puts in the mods folder, each a `mod.json`
-//! and the shaders it names (`docs/_reference/native-mods.md`).
+//! Native mods: folders in the mods folder, put there by hand or installed
+//! from a link ([`install`]), each a `mod.json` and the shaders it names (`docs/_reference/native-mods.md`).
 //!
 //! A mod is data. Its shaders draw where the app asks them to, from what the
 //! app hands them, so a mod reaches no file, network or sign-in. A mod is off
 //! until the user turns it on.
+
+pub mod install;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -17,6 +19,8 @@ const API: u32 = 1;
 /// The largest `mod.json` or shader read.
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_SETTINGS: usize = 64;
+/// Holds the link a mod was installed from; one put there by hand has none.
+const SOURCE_FILE: &str = ".source";
 /// The longest a cover may take to change, in seconds.
 const MAX_TRANSITION: f32 = 10.0;
 
@@ -107,6 +111,8 @@ pub struct Mod {
 #[derive(Debug)]
 pub struct Found {
     pub id: String,
+    /// The link it was installed from, which can update or remove it.
+    pub source: Option<String>,
     pub found: Result<Mod, String>,
 }
 
@@ -116,9 +122,12 @@ pub fn scan(dir: &Path) -> Vec<Found> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            entry.path().is_dir() && !entry.file_name().to_string_lossy().starts_with('.')
+        })
         .map(|entry| Found {
             id: entry.file_name().to_string_lossy().into_owned(),
+            source: std::fs::read_to_string(entry.path().join(SOURCE_FILE)).ok(),
             found: load(&entry.path()),
         })
         .collect();
@@ -153,11 +162,17 @@ fn load(dir: &Path) -> Result<Mod, String> {
     Ok(Mod { manifest, backdrop })
 }
 
-/// Reads `name` from the mod's own folder.
-fn read(dir: &Path, name: &str) -> Result<String, String> {
+/// Refuses a file name that could lead out of the mod's folder.
+fn plain_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
         return Err(format!("{name}: must be a file in the mod's folder"));
     }
+    Ok(())
+}
+
+/// Reads `name` from the mod's own folder.
+fn read(dir: &Path, name: &str) -> Result<String, String> {
+    plain_name(name)?;
     let path = dir.join(name);
     let fail = |e: std::io::Error| format!("{name}: {e}");
     let kind = std::fs::symlink_metadata(&path).map_err(fail)?;
@@ -214,7 +229,20 @@ fn check(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
+impl Manifest {
+    /// The files it names, besides itself.
+    fn files(&self) -> impl Iterator<Item = &str> {
+        self.backdrop.iter().map(|entry| entry.shader.as_str())
+    }
+}
+
 impl ModSettings {
+    /// Forgets mod `id`: its switch and its settings.
+    pub fn forget(&mut self, id: &str) {
+        self.enabled.remove(id);
+        self.values.remove(id);
+    }
+
     /// The value of `setting` in mod `id`, within its range.
     pub fn value(&self, id: &str, setting: &ModSetting) -> f32 {
         self.values

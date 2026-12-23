@@ -9,8 +9,16 @@ a `mod.json` and the shaders it names, drawn by the graphics card. A mod holds
 no program: it cannot read files, use the network or reach your sign-in. It is
 not a [TidaLuna plugin](luna-plugins.md), and neither needs the other.
 
-Open **Settings > Mods**, choose **Open folder**, put the mod's folder there,
-then choose **Reload**. Mods are off until you turn them on. A shader runs on
+There are two ways to add one in **Settings > Mods**:
+
+- **From a link.** Paste the `https://` link to its `mod.json` and choose
+  **Install**. The link of the file or its folder on GitHub works too. **Update**
+  gets it again from the same link, and **Remove** deletes it with its settings.
+- **By hand.** Choose **Open folder**, put the mod's folder there, then choose
+  **Reload**. This is the way to write a mod: edit, reload, look. Tidalfast
+  never replaces or deletes a folder you put there.
+
+Mods are off until you turn them on. A shader runs on
 your graphics card, and a badly written one can slow or freeze the display, so
 use mods you trust.
 
@@ -25,6 +33,10 @@ use mods you trust.
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
 | `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
 | `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 10, 0.65 when left out); `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
+
+To publish a mod, put its folder anywhere that serves files over HTTPS. The
+folder's name is the mod's name on disk: letters, digits, `-`, `_` and dots.
+Only `mod.json` and the files it names are downloaded.
 
 A `key` is up to 32 lowercase letters, digits and single underscores, starts
 with a letter, and is not one of the names below. A file is at most 256 KB.

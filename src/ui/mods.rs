@@ -16,13 +16,14 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
     let locale = app.locale;
     let mut any = false;
     let mut changed = false;
+    let busy = app.mod_install.busy;
     let mut settings = std::mem::take(&mut app.settings.mods);
 
     let title = gettext(locale, "Mods");
     let folder = gettext(locale, "Mods folder");
     let folder_note = gettext(
         locale,
-        "Put each mod in a folder of its own here, then reload. Mods draw parts of the app and cannot reach your account, files or network.",
+        "Install a mod from a link, or put its folder here and reload. Mods draw parts of the app and cannot reach your account, files or network.",
     );
     if row_matches(needle, &format!("{title} {folder}"), &folder_note) {
         any = true;
@@ -42,6 +43,8 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
                     }
                 });
             });
+            widgets::setting_row_separator(ui, &palette);
+            install_field(app, ui);
         });
     }
 
@@ -55,6 +58,7 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
                     section(ui, &palette, id, |ui| {
                         let label = gettext(locale, "This mod could not be loaded");
                         widgets::setting_row(ui, &palette, &label, error, |_| {});
+                        source_row(ui, &palette, locale, entry, busy, &mut app.actions);
                     });
                 }
                 continue;
@@ -95,6 +99,7 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
                     }
                 });
             }
+            source_row(ui, &palette, locale, entry, busy, &mut app.actions);
             if !on {
                 return;
             }
@@ -124,4 +129,70 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
         app.actions.push(Action::SettingsChanged);
     }
     any
+}
+
+/// The link a mod installs from.
+fn install_field(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let install = gettext(locale, "Install");
+    let label = gettext(locale, "Install from a link");
+    let field = widgets::labeled_field(
+        ui,
+        &palette,
+        locale,
+        &label,
+        &mut app.mod_install.link,
+        "https://.../mod.json",
+        false,
+    );
+    let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let ready = !app.mod_install.busy && !app.mod_install.link.trim().is_empty();
+        let clicked = ui
+            .add_enabled_ui(ready, |ui| theme::pill_button(ui, &palette, &install, true))
+            .inner
+            .clicked();
+        if ready && (clicked || entered) {
+            let link = app.mod_install.link.clone();
+            app.actions.push(Action::InstallMod(link));
+        }
+        if app.mod_install.busy {
+            ui.spinner();
+        } else if let Some(error) = &app.mod_install.error {
+            theme::text(ui, error, theme::medium(13.0), palette.danger);
+        }
+    });
+}
+
+/// Update and Remove, for a mod installed from a link.
+fn source_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    locale: crate::i18n::Locale,
+    entry: &crate::mods::Found,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    let Some(source) = &entry.source else {
+        return;
+    };
+    let label = gettext(locale, "Installed from a link");
+    let (update, remove) = (gettext(locale, "Update"), gettext(locale, "Remove"));
+    let width = theme::soft_button_width(ui, &update) + theme::soft_button_width(ui, &remove) + 6.0;
+    widgets::setting_row_sized(ui, palette, &label, source, width, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Laid right to left.
+            if theme::soft_button(ui, palette, None, &remove, false).clicked() {
+                actions.push(Action::RemoveMod(entry.id.clone()));
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                if theme::soft_button(ui, palette, None, &update, false).clicked() {
+                    actions.push(Action::InstallMod(source.clone()));
+                }
+            });
+        });
+    });
 }

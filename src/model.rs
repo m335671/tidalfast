@@ -1513,6 +1513,14 @@ impl Toast {
     }
 }
 
+/// Settings → Mods' link field, and the install it started.
+#[derive(Clone, Debug, Default)]
+pub struct ModInstall {
+    pub link: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1869,6 +1877,10 @@ pub enum Action {
     /// Read the mods folder again.
     ReloadMods,
     OpenModsFolder,
+    /// Install a mod from a link to its `mod.json`, or update it.
+    InstallMod(String),
+    /// Delete a mod installed from a link, by its folder name.
+    RemoveMod(String),
     /// Offline mode on or off (the banner's "Go online", the settings switch).
     SetOfflineMode(bool),
     SetTheme(crate::settings::ThemeChoice),
