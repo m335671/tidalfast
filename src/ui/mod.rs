@@ -32,6 +32,7 @@ pub mod lyrics_follow;
 pub mod menus;
 pub(crate) mod mod_cover;
 pub(crate) mod mod_shader;
+pub(crate) mod mod_shell;
 mod mods;
 mod motion_events;
 pub(crate) mod now_playing;
@@ -138,6 +139,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if covered {
         now_playing::backdrop(app, ui);
     }
+    let behind = signed_in && !covered && player_background::behind_pages(app, ui);
+    mod_shell::set(behind, app.settings.mods.bar(&app.mods));
+    let own_palette = app.palette;
+    if behind {
+        app.palette = mod_shell::inks(own_palette);
+    }
     let row = if signed_in { row_shift(ctx) } else { 0.0 };
     // When a theme pulls the content row up under the title bar (e.g.
     // `position: absolute` or negative margin on `_bar_`), keep its room so
@@ -179,16 +186,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !crate::window::fixed_size() {
         plugin_window_minimum(ctx);
     }
-    if !covered && slide > 0.0 {
-        // The backdrop's part behind the player bar, which stays on top.
-        let bar = Rect::from_min_max(
-            pos2(
-                window.left(),
-                window.bottom() - player_bar::reserved_height(ctx),
-            ),
-            window.max,
-        );
-        now_playing::backdrop_in(app, ui, window.translate(vec2(0.0, offset)), bar);
+    // The backdrop's part behind the player bar, which stays on top.
+    let bar_strip = Rect::from_min_max(
+        pos2(
+            window.left(),
+            window.bottom() - player_bar::reserved_height(ctx),
+        ),
+        window.max,
+    );
+    let sliding = !covered && slide > 0.0;
+    // The page runs on under a mod's bar, and the view slides over it there.
+    let slides_over_page = sliding && player_bar::mod_look(ctx).is_some();
+    if sliding && !slides_over_page {
+        now_playing::backdrop_in(app, ui, window.translate(vec2(0.0, offset)), bar_strip);
     }
     // A floating bar (radiant-lyrics, a theme) is TIDAL's fixed
     // `#footerPlayer` lifted off the window's edges: the page runs on under
@@ -280,6 +290,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         player_bar::paint_docked_shadow(ui, slide);
         if page_under_bar {
             let _part = part!("player bar");
+            if player_bar::mod_look(ctx).is_some() {
+                sidebar::run_on_under(ui, &app.palette, bar_strip);
+            }
+            if slides_over_page {
+                let view = window.translate(vec2(0.0, offset));
+                now_playing::backdrop_in(app, ui, view, bar_strip);
+            }
             player_bar::show_over_page(app, ui, window);
             player_bar::paint_docked_shadow(ui, slide);
         }
@@ -316,6 +333,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.palette
     };
     window_controls(ui, &controls_palette, app.locale);
+    app.palette = own_palette;
     window_resize(ui);
     cursor::apply(ctx);
 }
@@ -634,6 +652,13 @@ const COVER_BACKDROP_HEIGHT: f32 = 450.0;
 /// page. An album's box is not blurred.
 const COVER_BACKDROP_BLUR: f32 = 50.0;
 
+/// [`widgets::veil_shade`] for the page's header art, which fades into a
+/// mod's backdrop where one lies behind the page.
+fn art_veil(veil: f32) -> (Color32, Color32) {
+    let (top, foot) = widgets::veil_shade(veil);
+    (top, mod_shell::art_foot(foot))
+}
+
 /// TIDAL's `._dataContainer::before`: the cover scaled to cover the page's
 /// top 450 points, under black fading to solid black at the foot. An
 /// album's cover is laid as it is under 60 % black; a playlist's, mix's or
@@ -718,7 +743,7 @@ fn paint_cover_backdrop(
             } else {
                 BLURRED_VEIL
             };
-            let shade = tinted.unwrap_or_else(|| widgets::veil_shade(veil));
+            let shade = tinted.unwrap_or_else(|| art_veil(veil));
             let shade = own.map_or(shade, |own| own.shade(shade));
             // A playlist's box shows the cover's top (no
             // `background-position`), an album's its middle.
@@ -730,10 +755,12 @@ fn paint_cover_backdrop(
             widgets::paint_cover_wash_blurred(&layer, &texture, header, shade, blur, position);
         } else if let (true, Some(own)) = (sharp, own) {
             // The theme's own picture or brightness on the box.
-            let (top, foot) = own.shade(tinted.unwrap_or_else(|| widgets::veil_shade(ALBUM_VEIL)));
+            let (top, foot) = own.shade(tinted.unwrap_or_else(|| art_veil(ALBUM_VEIL)));
             let end = paint_list_end(&layer);
             widgets::multiply_painted(&layer, start, end, header, top, foot);
-        } else if let Some((top, foot)) = tinted {
+        } else if let Some((top, foot)) =
+            tinted.or_else(|| (sharp && mod_shell::behind()).then(|| art_veil(ALBUM_VEIL)))
+        {
             let end = paint_list_end(&layer);
             widgets::multiply_painted(&layer, start, end, header, top, foot);
         } else if sharp {
@@ -759,7 +786,7 @@ fn paint_cover_backdrop(
             } else {
                 None
             };
-            let shade = tokens.unwrap_or_else(|| widgets::veil_shade(veil));
+            let shade = tokens.unwrap_or_else(|| art_veil(veil));
             let shade = own.map_or(shade, |own| own.shade(shade));
             // A playlist's box sets no `background-position` (TIDAL 2.47.0's
             // `._dataContainer_9f47346::before`): the cover's top shows, the
@@ -825,7 +852,7 @@ fn page_panel(app: &mut App, ui: &mut egui::Ui, under: f32) {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(plugin_dom::surface(
             crate::luna::dom_anchors::keys::MAIN,
-            palette.window,
+            mod_shell::ground(palette.window, 0),
         )))
         .show(ui, |ui| {
             let rect = ui.max_rect();

@@ -254,13 +254,19 @@ pub(super) fn cover_wash_meshes(
                 shade(top.g(), foot.g()),
                 shade(top.b(), foot.b()),
             ];
+            let solid = |v: u8| f32::from(v) / 255.0;
+            let opaque = solid(top.a()) * (1.0 - fy) + solid(foot.a()) * fy;
             let cover_y = edge(y, rect.top(), rect.bottom());
             for &x in &xs {
                 let fx = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                 let alpha = (cover_y * edge(x, rect.left(), rect.right())).clamp(0.0, 1.0);
                 let [r, g, b] = shade.map(|v| (v * alpha).round() as u8);
-                let color =
-                    Color32::from_rgba_premultiplied(r, g, b, (alpha * 255.0).round() as u8);
+                let color = Color32::from_rgba_premultiplied(
+                    r,
+                    g,
+                    b,
+                    (alpha * opaque * 255.0).round() as u8,
+                );
                 // The foot is plain colour: egui's white texel.
                 let at = if mesh.texture_id == egui::TextureId::default() {
                     egui::epaint::WHITE_UV

@@ -918,7 +918,8 @@ fn floating_fill(palette: &theme::Palette, over_now_playing: bool) -> egui::Colo
         egui::Color32::from_black_alpha(77)
     } else if palette.tidal_dark() {
         // A theme's root base colour tints TIDAL's own panel.
-        super::plugin_dom::token_queue_fill().unwrap_or(egui::Color32::from_gray(23))
+        super::plugin_dom::token_queue_fill()
+            .unwrap_or_else(|| super::mod_shell::ground(egui::Color32::from_gray(23), 102))
     } else if palette.dark && !over_now_playing {
         // A dark theme's own surfaces leave TIDAL's panel as it is: its
         // grey glass (`linear-gradient(rgba(60,60,60,.35),

@@ -299,6 +299,24 @@ fn state_id() -> egui::Id {
     egui::Id::new("player-background")
 }
 
+/// Paints the backdrop of a mod that draws it behind every page over the
+/// whole window; whether it did. The pages' words are white, so only
+/// Tidalfast's own dark look has one, and only once a cover is there.
+pub fn behind_pages(app: &mut App, ui: &egui::Ui) -> bool {
+    let everywhere = app
+        .settings
+        .mods
+        .backdrop(&app.mods)
+        .is_some_and(|(hook, _)| hook.everywhere);
+    if !everywhere || !app.palette.tidal_dark() || app.now_playing().is_none() {
+        return false;
+    }
+    let window = ui.max_rect();
+    paint(app, ui, window, window);
+    ui.data(|data| data.get_temp::<State>(state_id()))
+        .is_some_and(|state| state.covers.current.is_some())
+}
+
 /// Paints the background over `rect`, shown only inside `clip`.
 pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     let ctx = ui.ctx().clone();

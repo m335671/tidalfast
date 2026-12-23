@@ -74,7 +74,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let bar_fill = if backdrop.is_some() || !bar_open {
         egui::Color32::TRANSPARENT
     } else {
-        super::plugin_dom::surface(crate::luna::dom_anchors::keys::BAR, bar_palette.window)
+        super::plugin_dom::surface(
+            crate::luna::dom_anchors::keys::BAR,
+            super::mod_shell::ground(bar_palette.window, 0),
+        )
     };
     egui::Panel::top("title-bar")
         .exact_size(HEIGHT)

@@ -23,6 +23,11 @@ const MAX_SETTINGS: usize = 64;
 const SOURCE_FILE: &str = ".source";
 /// The longest a cover may take to change, in seconds.
 const MAX_TRANSITION: f32 = 15.0;
+/// The most the player bar's corners are rounded, or its gap to the window's
+/// edges, in points.
+const MAX_BAR_GAP: f32 = 64.0;
+/// The most the page is blurred under the player bar, in points.
+const MAX_BAR_BLUR: f32 = 100.0;
 
 /// What Settings saves of mods, by the mods' folder names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,6 +59,7 @@ pub struct Manifest {
     pub settings: Vec<ModSetting>,
     backdrop: Option<HookEntry>,
     cover: Option<HookEntry>,
+    player_bar: Option<BarEntry>,
 }
 
 /// A slider, handed to the mod's shaders as `u_<key>`.
@@ -68,24 +74,69 @@ pub struct ModSetting {
     pub default: f32,
 }
 
-/// How long one song's cover takes to give way to the next: a number, or the
-/// key of the setting that holds it.
+/// A number, or the key of the setting that holds it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum Seconds {
+enum Amount {
     Fixed(f32),
     Setting(String),
+}
+
+impl Amount {
+    /// Whether it stays from 0 to `max` wherever `settings` are put.
+    fn within(&self, max: f32, settings: &[ModSetting]) -> bool {
+        let allowed = 0.0..=max;
+        match self {
+            Self::Fixed(value) => allowed.contains(value),
+            Self::Setting(key) => settings
+                .iter()
+                .any(|s| s.key == *key && allowed.contains(&s.min) && allowed.contains(&s.max)),
+        }
+    }
 }
 
 /// A part of the app the mod draws.
 #[derive(Clone, Debug, Deserialize)]
 struct HookEntry {
     shader: String,
-    transition: Option<Seconds>,
+    /// How long one song's cover takes to give way to the next, in seconds.
+    transition: Option<Amount>,
     /// The backdrop's: lay the app's shading for the text over it. A mod that darkens its
     /// own backdrop turns this off.
     #[serde(default = "yes")]
     shade: bool,
+    /// The backdrop's: draw it behind every page too.
+    #[serde(default)]
+    everywhere: bool,
+}
+
+/// The player bar as a dark glass card over the page.
+#[derive(Clone, Debug, Deserialize)]
+struct BarEntry {
+    /// Its corners, and its gap to the window's edges, in points.
+    #[serde(default = "none")]
+    radius: Amount,
+    #[serde(default = "none")]
+    spacing: Amount,
+    /// How dark it is, from 0 to 100.
+    tint: Amount,
+    /// How much what lies under it is blurred, in points.
+    #[serde(default = "none")]
+    blur: Amount,
+}
+
+fn none() -> Amount {
+    Amount::Fixed(0.0)
+}
+
+/// The player bar's look, as the mod's settings stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarLook {
+    pub radius: f32,
+    pub spacing: f32,
+    /// 0 to 1.
+    pub tint: f32,
+    pub blur: f32,
 }
 
 fn yes() -> bool {
@@ -106,8 +157,10 @@ pub struct Shader {
 #[derive(Debug)]
 pub struct Hook {
     pub shader: Shader,
-    transition: Option<Seconds>,
+    transition: Option<Amount>,
     pub shade: bool,
+    /// Draw it behind every page, not only the now-playing view.
+    pub everywhere: bool,
     /// Every `u_` name of the mod's settings, in the manifest's order.
     pub uniforms: Vec<String>,
 }
@@ -126,8 +179,8 @@ impl Hook {
     /// for the app's own length.
     pub fn seconds(&self, values: &[f32]) -> Option<f32> {
         match self.transition.as_ref()? {
-            Seconds::Fixed(seconds) => Some(*seconds),
-            Seconds::Setting(key) => self
+            Amount::Fixed(seconds) => Some(*seconds),
+            Amount::Setting(key) => self
                 .uniforms
                 .iter()
                 .position(|name| name.strip_prefix("u_") == Some(key))
@@ -187,6 +240,7 @@ fn load(dir: &Path) -> Result<Mod, String> {
             },
             transition: entry.transition.clone(),
             shade: entry.shade,
+            everywhere: entry.everywhere,
             uniforms: manifest
                 .settings
                 .iter()
@@ -259,18 +313,21 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("mod.json: setting {key:?} has no valid range"));
         }
     }
-    let allowed = 0.0..=MAX_TRANSITION;
-    for transition in manifest.hooks().filter_map(|h| h.transition.as_ref()) {
-        let fits = match transition {
-            Seconds::Fixed(seconds) => allowed.contains(seconds),
-            Seconds::Setting(key) => manifest
-                .settings
-                .iter()
-                .any(|s| s.key == *key && allowed.contains(&s.min) && allowed.contains(&s.max)),
-        };
-        if !fits {
+    let transitions = manifest
+        .hooks()
+        .filter_map(|hook| Some(("transition", hook.transition.as_ref()?, MAX_TRANSITION)));
+    let bar = manifest.player_bar.iter().flat_map(|bar| {
+        [
+            ("radius", &bar.radius, MAX_BAR_GAP),
+            ("spacing", &bar.spacing, MAX_BAR_GAP),
+            ("tint", &bar.tint, 100.0),
+            ("blur", &bar.blur, MAX_BAR_BLUR),
+        ]
+    });
+    for (name, amount, max) in transitions.chain(bar) {
+        if !amount.within(max, &manifest.settings) {
             return Err(format!(
-                "mod.json: transition must be 0 to {MAX_TRANSITION} seconds, or a setting that is"
+                "mod.json: {name} must be 0 to {max}, or a setting that is"
             ));
         }
     }
@@ -314,13 +371,16 @@ impl ModSettings {
             return;
         }
         let draws = |entry: &Found| match &entry.found {
-            Ok(found) => (found.backdrop.is_some(), found.cover.is_some()),
-            Err(_) => (false, false),
+            Ok(found) => [
+                found.backdrop.is_some(),
+                found.cover.is_some(),
+                found.manifest.player_bar.is_some(),
+            ],
+            Err(_) => [false; 3],
         };
-        if let Some((backdrop, cover)) = mods.iter().find(|entry| entry.id == id).map(draws) {
+        if let Some(parts) = mods.iter().find(|entry| entry.id == id).map(draws) {
             for other in mods {
-                let (its_backdrop, its_cover) = draws(other);
-                if backdrop && its_backdrop || cover && its_cover {
+                if parts.iter().zip(draws(other)).any(|(a, b)| *a && b) {
                     self.enabled.remove(&other.id);
                 }
             }
@@ -337,6 +397,30 @@ impl ModSettings {
     /// [`Self::backdrop`], for the change of cover.
     pub fn cover(&self, mods: &[Found]) -> Option<(Arc<Hook>, Vec<f32>)> {
         self.hook(mods, |found| found.cover.as_ref())
+    }
+
+    /// The look the turned-on mod gives the player bar.
+    pub fn bar(&self, mods: &[Found]) -> Option<BarLook> {
+        mods.iter()
+            .filter(|entry| self.enabled.contains(&entry.id))
+            .find_map(|entry| {
+                let manifest = &entry.found.as_ref().ok()?.manifest;
+                let bar = manifest.player_bar.as_ref()?;
+                let value = |amount: &Amount| match amount {
+                    Amount::Fixed(value) => *value,
+                    Amount::Setting(key) => manifest
+                        .settings
+                        .iter()
+                        .find(|setting| setting.key == *key)
+                        .map_or(0.0, |setting| self.value(&entry.id, setting)),
+                };
+                Some(BarLook {
+                    radius: value(&bar.radius),
+                    spacing: value(&bar.spacing),
+                    tint: value(&bar.tint) / 100.0,
+                    blur: value(&bar.blur),
+                })
+            })
     }
 
     fn hook(
@@ -397,6 +481,45 @@ mod tests {
         settings.set_enabled(&mods, "cover", true);
         assert_eq!(settings.enabled.iter().collect::<Vec<_>>(), ["cover"]);
         assert!(settings.backdrop(&mods).is_none());
+    }
+
+    #[test]
+    fn a_mod_gives_the_player_bar_a_look_from_its_settings() {
+        let root = crate::paths::unique_test_dir("mods-bar");
+        let bar = |id: &str, bar: &str| {
+            write(
+                &root,
+                id,
+                &format!(
+                    r#"{{"api": 1, "name": "x", "player_bar": {bar},
+                    "settings": [{{"key": "gap", "label": "l", "min": 0, "max": 50, "default": 10}},
+                    {{"key": "far", "label": "l", "min": 0, "max": 500, "default": 10}}]}}"#
+                ),
+            );
+        };
+        bar("a", r#"{"spacing": "gap", "tint": 50, "blur": 15}"#);
+        bar("b", r#"{"tint": 0}"#);
+        bar("far", r#"{"spacing": "far", "tint": 50}"#);
+        bar("missing", r#"{"spacing": "nothing", "tint": 50}"#);
+        let mods = scan(&root);
+        for entry in &mods {
+            assert_eq!(entry.found.is_ok(), entry.id.len() == 1, "{}", entry.id);
+        }
+        let mut settings = ModSettings::default();
+        assert_eq!(settings.bar(&mods), None);
+        settings.set_enabled(&mods, "b", true);
+        settings.set_enabled(&mods, "a", true);
+        assert_eq!(settings.enabled.len(), 1, "one mod draws the bar");
+        settings.values = [("a".into(), [("gap".into(), 20.0)].into())].into();
+        assert_eq!(
+            settings.bar(&mods),
+            Some(BarLook {
+                radius: 0.0,
+                spacing: 20.0,
+                tint: 0.5,
+                blur: 15.0
+            })
+        );
     }
 
     fn write(root: &Path, id: &str, manifest: &str) {

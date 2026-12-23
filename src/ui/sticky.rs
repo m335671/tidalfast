@@ -244,6 +244,21 @@ pub fn pinned(controls_bottom: f32, page_top: f32) -> bool {
     controls_bottom < page_top
 }
 
+/// What lies under a pinned bar, blurred, where a mod's backdrop is behind the
+/// page: the bar has no colour of its own to hide the rows with.
+pub fn glass_ground(ui: &egui::Ui, bar: Rect) {
+    let blur = super::backdrop::Backdrop {
+        blur: 10.0,
+        rows: Vec::new(),
+    };
+    super::backdrop::paint(
+        ui.painter(),
+        bar,
+        egui::CornerRadius::ZERO,
+        &std::sync::Arc::new(blur),
+    );
+}
+
 /// Pins the bar at the top of `area` (the scrolled viewport) once the
 /// page's controls are above it.
 pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
@@ -290,10 +305,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, area: Rect) {
     // (NoPlaylistBackgroundImage).
     let key = crate::luna::dom_anchors::keys::PAGE_SMALL_HEADER;
     super::plugin_dom::page_small_header(bar);
-    let fill = super::plugin_dom::surface(key, palette.window);
+    let glass = super::mod_shell::behind();
+    if glass {
+        glass_ground(ui, bar);
+    }
+    let fill = super::plugin_dom::surface(key, super::mod_shell::ground(palette.window, 128));
     super::plugin_dom::claim_fill_of(key);
     ui.painter().rect_filled(bar, 0.0, fill);
     if palette.dark
+        && !glass
         && !super::plugin_dom::before_image_removed(key)
         && let Some(url) = &hero.cover
     {

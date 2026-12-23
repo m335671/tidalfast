@@ -10974,9 +10974,10 @@ pub fn text_point(key: &str, offset: usize) {
     }
 }
 
-/// Whether the page has a background picture or plugin layer behind it.
+/// Whether the page has a background picture, plugin layer or mod's backdrop
+/// behind it.
 pub fn page_see_through() -> bool {
-    see_through()
+    super::mod_shell::behind() || see_through()
 }
 
 /// Whether the main area and sidebar show what is painted under them: a

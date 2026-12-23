@@ -1396,7 +1396,11 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
     // portrait backdrop, TIDAL's portrait still fades into solid dark base.
     // Extend the veil down past the header controls so the dark edge never
     // cuts horizontally across the Play/Shuffle/Share/More buttons.
-    let veil_h = if !custom_bg && palette.window != app.palette.window {
+    let over_mod = !custom_bg && super::mod_shell::behind();
+    let veil_h = if over_mod {
+        // The copies end here: they fade out over their whole height.
+        PORTRAIT_HEIGHT - PORTRAIT_RISE
+    } else if !custom_bg && palette.window != app.palette.window {
         ui.data(|d| d.get_temp::<f32>(controls_extent_id(id)))
             .unwrap_or(480.0)
             .clamp(480.0, 620.0)
@@ -1415,19 +1419,20 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
             &layer,
             veil,
             egui::Color32::from_rgba_unmultiplied(12, 12, 12, 102),
-            palette.window,
+            super::mod_shell::art_foot(palette.window),
         );
     }
     let first = page.center().x - PORTRAIT * 1.5;
     for (index, dim) in [(0.0_f32, 0.6), (1.0, 0.2), (2.0, 0.6)] {
         let left = (first + PORTRAIT * index).round();
-        let copy = Rect::from_min_size(pos2(left, page.top()), vec2(PORTRAIT, 615.0))
-            .translate(vec2(0.0, -20.0));
+        let copy = Rect::from_min_size(pos2(left, page.top()), vec2(PORTRAIT, PORTRAIT_HEIGHT))
+            .translate(vec2(0.0, -PORTRAIT_RISE));
         if copy.right() < page.left() || copy.left() > page.right() {
             continue;
         }
         let mut copy_layer = layer.new_child(egui::UiBuilder::new().max_rect(copy));
         copy_layer.set_clip_rect(veil.intersect(copy).intersect(ui.clip_rect()));
+        let start = super::paint_list_end(&copy_layer);
         if index == 1.0 {
             widgets::paint_cover(
                 &copy_layer,
@@ -1466,7 +1471,17 @@ pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
                 }
             }
         }
-        if !custom_bg {
+        if over_mod {
+            let end = super::paint_list_end(&copy_layer);
+            widgets::multiply_painted(
+                &copy_layer,
+                start,
+                end,
+                copy,
+                egui::Color32::from_gray((255.0 * (1.0 - dim)) as u8),
+                egui::Color32::TRANSPARENT,
+            );
+        } else if !custom_bg {
             let shade = veil.intersect(copy);
             widgets::paint_vertical_gradient(
                 &copy_layer,
@@ -1559,6 +1574,9 @@ fn artist_hero_ink(palette: &theme::Palette) -> (egui::Color32, egui::Color32) {
 
 /// One copy of the portrait in TIDAL's backdrop.
 const PORTRAIT: f32 = 575.0;
+/// Its height, and how far it starts above the page.
+const PORTRAIT_HEIGHT: f32 = 615.0;
+const PORTRAIT_RISE: f32 = 20.0;
 
 /// The page behind the artist page's Top Tracks "View all": every top
 /// track TIDAL lists for the artist, a page at a time as the list scrolls.
@@ -2028,17 +2046,24 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
     layer.set_clip_rect(bar.intersect(ui.clip_rect()));
     layer.multiply_opacity(fade);
     let ui = &mut layer;
-    ui.painter().rect_filled(bar, 0.0, palette.window);
-    // TIDAL's blurred backdrop: the artist picture, blurred once and cached,
-    // under a veil of the window colour so the controls stay legible.
-    if let Some(url) = pick_image(&artist.images, 80) {
-        let art = app.backend.art().clone();
-        if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, url) {
-            widgets::paint_cover_wash(ui, &texture, bar, 0.0);
+    if super::mod_shell::behind() {
+        super::sticky::glass_ground(ui, bar);
+        ui.painter()
+            .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(128));
+    } else {
+        ui.painter().rect_filled(bar, 0.0, palette.window);
+        // TIDAL's blurred backdrop: the artist picture, blurred once and
+        // cached, under a veil of the window colour so the controls stay
+        // legible.
+        if let Some(url) = pick_image(&artist.images, 80) {
+            let art = app.backend.art().clone();
+            if let Some(texture) = app.softened_covers.wash(ui.ctx(), &art, url) {
+                widgets::paint_cover_wash(ui, &texture, bar, 0.0);
+            }
         }
+        ui.painter()
+            .rect_filled(bar, 0.0, palette.window.gamma_multiply(0.62));
     }
-    ui.painter()
-        .rect_filled(bar, 0.0, palette.window.gamma_multiply(0.62));
     ui.painter().line_segment(
         [bar.left_bottom(), bar.right_bottom()],
         egui::Stroke::new(

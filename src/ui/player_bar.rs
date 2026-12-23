@@ -49,7 +49,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // TIDAL: #282828 at 75 % over the page, a white 8 % line on top. The
     // bar stays plain; the cover's colours show only behind now playing.
     let fill = if palette.tidal_dark() {
-        Color32::from_rgb(30, 30, 30)
+        super::mod_shell::ground(Color32::from_rgb(30, 30, 30), 128)
     } else if palette.dark && palette.themed {
         // The same glass over the page a theme colours (Tidalify's grey 18
         // shows as grey 34 in TIDAL, Solo v2's near black as 30).
@@ -95,6 +95,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let own = plugin_dom::footer_under_glass(own?, palette.window);
             (own.a() < 255).then_some((backdrop, own))
         });
+    // A mod's look for the bar, unless a theme styles it.
+    let backdrop = match mod_look(ui.ctx()) {
+        Some(look) if backdrop.is_none() => {
+            let blur = super::backdrop::Backdrop {
+                blur: look.blur,
+                rows: Vec::new(),
+            };
+            let alpha = (look.tint * 255.0).round() as u8;
+            let own = if palette.dark || over_view > 0.0 {
+                Color32::from_black_alpha(alpha)
+            } else {
+                Color32::from_white_alpha(alpha)
+            };
+            Some((std::sync::Arc::new(blur), own))
+        }
+        _ => backdrop,
+    };
     let fill = if backdrop.is_some() {
         Color32::TRANSPARENT
     } else if floating.is_some() && over_view < 1.0 {
@@ -316,8 +333,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The floating bar a theme the user applied asks for.
+/// The floating bar a theme the user applied asks for, else a mod's.
 fn floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
+    themed_floating(ctx).or_else(super::mod_shell::floating)
+}
+
+/// The look a mod gives the bar, unless a theme floats it its own way.
+pub fn mod_look(ctx: &egui::Context) -> Option<crate::mods::BarLook> {
+    super::mod_shell::bar().filter(|_| themed_floating(ctx).is_none())
+}
+
+fn themed_floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
     plugin_dom::theme_layout(ctx).and_then(|l| l.player_bar)
 }
 
@@ -372,7 +398,7 @@ pub fn show_over_page(app: &mut App, ui: &mut egui::Ui, window: Rect) {
 /// them in TIDAL; the bar's own fill lies over the rest. Faded out with
 /// the now-playing view up (`.nowPlayingVisible::before { opacity: 0 }`).
 pub fn paint_shade(ui: &egui::Ui, window: Rect, view: f32) {
-    if view >= 1.0 || !plugin_dom::footer_shade() {
+    if view >= 1.0 || !plugin_dom::footer_shade() || mod_look(ui.ctx()).is_some() {
         return;
     }
     let top_gap = floating(ui.ctx()).map_or(0.0, |f| f32::from(f.gaps.top));

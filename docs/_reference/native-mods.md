@@ -32,8 +32,9 @@ use mods you trust.
 | `name` | Shown in Settings |
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
 | `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
-| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
+| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out) |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
+| `player_bar` | Optional: a look for the player bar, see below. No shader |
 
 To publish a mod, put its folder anywhere that serves files over HTTPS. The
 folder's name is the mod's name on disk: letters, digits, `-`, `_` and dots.
@@ -59,6 +60,26 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 | `u_size` | The view's size in pixels |
 | `u_<key>` | Each setting |
 | `mod_uv()` | This pixel in the view, `0,0` at the top left and `1,1` at the bottom right |
+
+With `everywhere`, the same backdrop also lies behind the pages, the sidebar and
+the title bar, which let it show, while a song is loaded. It runs on from one to
+the other. This is for Tidalfast's dark look only: the light look and TidaLuna
+themes keep their own colours. The whole window is then drawn up to 30 times a
+second while a song plays, which costs more than a still page.
+
+## Player bar
+
+`player_bar` makes the player bar a glass card with the page running on under it.
+Each value is a number or the `key` of the setting that holds it:
+
+| Field | |
+| --- | --- |
+| `tint` | How dark the glass is, 0 to 100 |
+| `blur` | How much what lies under it is blurred, in points, 0 to 100 (0 when left out) |
+| `spacing` | The gap to the window's sides and foot, in points, 0 to 64 (0 when left out) |
+| `radius` | How round its corners are, in points, 0 to 64 (0 when left out) |
+
+A TidaLuna theme that styles the bar goes first.
 
 ## Cover
 

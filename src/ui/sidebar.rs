@@ -981,7 +981,7 @@ fn slide(ctx: &egui::Context, width: f32) -> Option<f32> {
 /// ([`glass`]) the fill is the theme's own, over the blurred page.
 fn panel_fill(ctx: &egui::Context, palette: &theme::Palette) -> egui::Color32 {
     let key = crate::luna::dom_anchors::keys::SIDEBAR;
-    let fill = super::plugin_dom::surface(key, palette.window);
+    let fill = super::plugin_dom::surface(key, super::mod_shell::ground(palette.window, 77));
     if !over_page(ctx) {
         return fill;
     }
