@@ -33,6 +33,7 @@ use mods you trust.
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
 | `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
 | `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 10, 0.65 when left out); `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
+| `cover` | Optional: `shader` and `transition`, as for `backdrop` |
 
 To publish a mod, put its folder anywhere that serves files over HTTPS. The
 folder's name is the mod's name on disk: letters, digits, `-`, `_` and dots.
@@ -43,8 +44,8 @@ with a letter, and is not one of the names below. A file is at most 256 KB.
 
 ## Backdrop
 
-The backdrop replaces the background of the now-playing view. One mod draws it
-at a time. Tidalfast's own shading for the text stays on top unless `shade` is
+The backdrop replaces the background of the now-playing view. One mod draws
+each part of the app at a time. Tidalfast's own shading for the text stays on top unless `shade` is
 `false`: then the mod keeps the backdrop dark enough for white text.
 
 The shader is a GLSL fragment shader without `#version`, written for both GLSL
@@ -59,5 +60,24 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 | `u_<key>` | Each setting |
 | `mod_uv()` | This pixel in the view, `0,0` at the top left and `1,1` at the bottom right |
 
-A shader that does not compile is left out, the usual background is drawn, and
-Settings shows the driver's message.
+## Cover
+
+The cover hook draws the change from one song's cover to the next in the
+now-playing view, and leans with the cover under the pointer. It runs only
+during the change: Tidalfast draws its own cover before and after, so `u_mix` 0
+should look like the old cover and 1 like the new one. It does not run with
+reduced motion.
+
+The names are the backdrop's, except:
+
+| Name | |
+| --- | --- |
+| `u_cover`, `u_previous` | The two covers, sharp |
+| `mod_cover(uv)`, `mod_previous(uv)` | Their colour at `uv` in the cover's box. Use these: a cover that is not square is cropped to it |
+| `u_time` | Seconds since the change began |
+| `u_size` | The cover's size in pixels, not leaning |
+
+## When a shader fails
+
+A shader that does not compile is left out, Tidalfast draws that part as usual,
+and Settings shows the driver's message.

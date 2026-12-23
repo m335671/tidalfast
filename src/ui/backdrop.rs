@@ -324,16 +324,17 @@ impl<C, V> ContextCache<C, V> {
 /// window's), made on first use; `None` where they could not be made.
 static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
 
-/// `fs` over [`QUAD_VS`], or what the driver says is wrong with it.
+/// `vs` and `fs` linked, or what the driver says is wrong with them.
 pub(super) unsafe fn program(
     gl: &glow::Context,
     header: &str,
+    vs: &str,
     fs: &str,
 ) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program()?;
         let mut shaders = Vec::new();
-        for (kind, src) in [(glow::VERTEX_SHADER, QUAD_VS), (glow::FRAGMENT_SHADER, fs)] {
+        for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
             let shader = gl.create_shader(kind)?;
             gl.shader_source(shader, &format!("{header}{src}"));
             gl.compile_shader(shader);
@@ -368,7 +369,7 @@ impl Gpu {
         let header = shader_header(gl)?;
         unsafe {
             let made = |fs| {
-                program(gl, header, fs)
+                program(gl, header, QUAD_VS, fs)
                     .map_err(|error| log::warn!("backdrop shader: {error}"))
                     .ok()
             };

@@ -103,7 +103,7 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
             if !on {
                 return;
             }
-            if let Some(error) = found.backdrop.as_ref().and_then(|b| b.shader.error.get()) {
+            if let Some(error) = found.hooks().find_map(|hook| hook.shader.error.get()) {
                 let label = gettext(locale, "This mod's backdrop could not be drawn");
                 widgets::setting_row(ui, &palette, &label, error, |_| {});
             }

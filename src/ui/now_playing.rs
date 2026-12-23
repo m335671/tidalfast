@@ -924,18 +924,20 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
         super::plugin_dom::picture(|| crate::luna::dom_anchors::keys::NP_ARTWORK_IMG)
             .filter(|src| Some(src.as_str()) != now.art_url.as_deref())
             .filter(|src| Some(src.as_str()) != now.art_small.as_deref());
+    let url = plugin_cover
+        .as_deref()
+        .or(now.art_url.as_deref())
+        .or(now.art_small.as_deref());
+    let style = super::plugin_dom::playing_cover_style(1);
     widgets::playing_cover(
         ui,
         &theme::Palette::dark(),
         app.backend.art(),
         "now-playing-view",
-        plugin_cover
-            .as_deref()
-            .or(now.art_url.as_deref())
-            .or(now.art_small.as_deref()),
+        url,
         cover,
         0.0,
-        super::plugin_dom::playing_cover_style(1).as_ref(),
+        style.as_ref(),
     );
     // TIDAL's animated cover over the still one; held while paused.
     if app.settings.animated_covers
@@ -949,6 +951,13 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
             egui::CornerRadius::ZERO,
             now.playing,
         );
+    }
+    // A cover a theme restyles changes the theme's way.
+    if let Some(url) = url
+        && style.is_none()
+    {
+        let key = plugin_cover.as_deref().or(now.art_small.as_deref());
+        super::mod_cover::paint(app, ui, cover, key.unwrap_or(url), url);
     }
     // What plugins put in the tilting box (after the picture, or at its
     // end) leans with it.

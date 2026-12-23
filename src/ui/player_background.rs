@@ -352,10 +352,12 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
                 let previous = state.covers.previous.as_ref().map_or(cover, |p| &p.0);
                 painter.add(super::mod_shader::shape(
                     rect,
+                    None,
                     backdrop,
                     super::mod_shader::Frame {
                         cover: cover.id(),
                         previous: previous.id(),
+                        fit: [egui::Vec2::splat(1.0); 2],
                         mix,
                         time: state.mod_clock.time,
                         values,

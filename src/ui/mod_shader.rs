@@ -1,17 +1,38 @@
-//! Draws a native mod's backdrop shader (`crate::mods`) over the now-playing
-//! view, in an egui paint callback.
+//! Draws a native mod's shaders (`crate::mods`) in the now-playing view, in
+//! egui paint callbacks.
 
 use std::sync::{Arc, Mutex};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
-use egui::Rect;
+use egui::{Pos2, Rect, Vec2};
 
 use super::backdrop::{ContextCache, program, shader_header};
-use crate::mods::Backdrop;
+use crate::mods::Hook;
 
-/// The names after `u_` that [`PRELUDE`] takes.
-pub const RESERVED: [&str; 7] = ["cover", "previous", "mix", "time", "size", "rect", "quad"];
+/// The names after `u_` that [`PRELUDE`] and [`VERTEX`] take.
+pub const RESERVED: [&str; 8] = [
+    "cover",
+    "previous",
+    "cover_fit",
+    "previous_fit",
+    "mix",
+    "time",
+    "size",
+    "corners",
+];
+
+/// The box, or where its tilt puts its corners, each with its perspective
+/// divisor so that what is drawn leans right.
+const VERTEX: &str = r"
+uniform vec3 u_corners[4];
+out vec2 v_uv;
+void main() {
+    vec3 at = u_corners[gl_VertexID];
+    v_uv = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    gl_Position = vec4(at.xy * at.z, 0.0, at.z);
+}
+";
 
 /// Goes before every mod's shader. `#line 1` makes the driver's messages
 /// count the mod's own lines.
@@ -21,62 +42,94 @@ uniform sampler2D u_previous;
 uniform float u_mix;
 uniform float u_time;
 uniform vec2 u_size;
-uniform vec4 u_rect;
+uniform vec2 u_cover_fit;
+uniform vec2 u_previous_fit;
+in vec2 v_uv;
 out vec4 o_color;
-vec2 mod_uv() {
-    vec2 uv = (gl_FragCoord.xy - u_rect.xy) / u_rect.zw;
-    return vec2(uv.x, 1.0 - uv.y);
-}
+vec2 mod_uv() { return v_uv; }
+vec3 mod_cover(vec2 uv) { return texture(u_cover, (uv - 0.5) * u_cover_fit + 0.5).rgb; }
+vec3 mod_previous(vec2 uv) { return texture(u_previous, (uv - 0.5) * u_previous_fit + 0.5).rgb; }
 ";
 
-/// What a backdrop shader is told for one frame.
+/// What a shader is told for one frame.
 pub struct Frame {
     pub cover: egui::TextureId,
     /// The cover fading out; the current one again when none is.
     pub previous: egui::TextureId,
+    /// The part of each, `cover` first, that shows in the box.
+    pub fit: [Vec2; 2],
     /// How far `cover` has come in, 0 to 1 at a steady pace.
     pub mix: f32,
-    /// Seconds of play, slowing to a stop on pause.
+    /// The hook's clock, in seconds.
     pub time: f32,
     /// The mod's settings, in its manifest's order.
     pub values: Vec<f32>,
 }
 
-/// The program of the shader drawn last; `None` when it did not compile.
+/// The programs made last, one for each part a mod can draw, by their
+/// shaders' serials; `None` for one that did not compile.
 struct Gpu {
     vao: glow::VertexArray,
-    current: Option<(u64, Option<glow::Program>)>,
+    programs: Vec<(u64, Option<glow::Program>)>,
 }
+
+/// The backdrop and the cover.
+const PARTS: usize = 2;
 
 static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
 
-/// The shape that draws `backdrop` over `rect`.
-pub fn shape(rect: Rect, backdrop: Arc<Backdrop>, frame: Frame) -> egui::Shape {
+/// The shape that draws `hook` over `rect`, or over where `tilted` puts its
+/// corners (`cover_tilt::projected`).
+pub fn shape(
+    rect: Rect,
+    tilted: Option<[(Pos2, f32); 4]>,
+    hook: Arc<Hook>,
+    frame: Frame,
+) -> egui::Shape {
+    let area = tilted.map_or(rect, |c| Rect::from_points(&c.map(|(at, _)| at)));
+    let corners = tilted.unwrap_or_else(|| {
+        [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ]
+        .map(|at| (at, 1.0))
+    });
+    let [left_top, right_top, right_bottom, left_bottom] = corners.map(|(at, w)| {
+        let part = (at - area.min) / area.size();
+        [part.x * 2.0 - 1.0, 1.0 - part.y * 2.0, w]
+    });
+    let strip = [left_top, right_top, left_bottom, right_bottom].concat();
     let callback = egui_glow::CallbackFn::new(move |info, painter| {
         // SAFETY: the callback runs inside egui_glow's paint, with its
         // context current; egui_glow sets again every state it changes.
-        unsafe { draw(&info, painter, &backdrop, &frame) };
+        unsafe {
+            let size = rect.size() * info.pixels_per_point;
+            draw(painter, &hook, &frame, &strip, size);
+        };
     });
     egui::Shape::Callback(egui::PaintCallback {
-        rect,
+        rect: area,
         callback: Arc::new(callback),
     })
 }
 
-fn source(backdrop: &Backdrop) -> String {
-    let settings: String = backdrop
+fn source(hook: &Hook) -> String {
+    let settings: String = hook
         .uniforms
         .iter()
         .map(|name| format!("uniform float {name};\n"))
         .collect();
-    format!("{PRELUDE}{settings}#line 1\n{}", backdrop.shader.source)
+    format!("{PRELUDE}{settings}#line 1\n{}", hook.shader.source)
 }
 
 unsafe fn draw(
-    info: &egui::PaintCallbackInfo,
     painter: &egui_glow::Painter,
-    backdrop: &Backdrop,
+    hook: &Hook,
     frame: &Frame,
+    corners: &[f32],
+    size: Vec2,
 ) {
     let gl = painter.gl();
     let (Some(cover), Some(previous)) = (
@@ -93,34 +146,39 @@ unsafe fn draw(
             .get_or_insert_with(gl, || {
                 Some(Gpu {
                     vao: gl.create_vertex_array().ok()?,
-                    current: None,
+                    programs: Vec::new(),
                 })
             })
             .as_mut()
         else {
             return;
         };
-        let serial = backdrop.shader.serial;
-        if gpu.current.is_none_or(|(held, _)| held != serial) {
-            if let Some((_, Some(old))) = gpu.current.take() {
+        let serial = hook.shader.serial;
+        if gpu.programs.iter().all(|(held, _)| *held != serial) {
+            if gpu.programs.len() == PARTS
+                && let (_, Some(old)) = gpu.programs.remove(0)
+            {
                 gl.delete_program(old);
             }
             let made = shader_header(gl)
                 .ok_or_else(|| "needs OpenGL 3 or OpenGL ES 3".to_owned())
-                .and_then(|header| program(gl, header, &source(backdrop)));
-            gpu.current = Some((
+                .and_then(|header| program(gl, header, VERTEX, &source(hook)));
+            gpu.programs.push((
                 serial,
                 made.map_err(|error| {
-                    log::warn!("mod backdrop shader: {error}");
-                    let _ = backdrop.shader.error.set(error);
+                    log::warn!("mod shader: {error}");
+                    let _ = hook.shader.error.set(error);
                 })
                 .ok(),
             ));
         }
-        let Some((_, Some(program))) = gpu.current else {
+        let Some(program) = gpu
+            .programs
+            .iter()
+            .find_map(|(held, program)| program.filter(|_| *held == serial))
+        else {
             return;
         };
-        let view = info.viewport_in_pixels();
         let at = |name: &str| gl.get_uniform_location(program, name);
         gl.use_program(Some(program));
         gl.bind_vertex_array(Some(gpu.vao));
@@ -130,20 +188,16 @@ unsafe fn draw(
             gl.uniform_1_i32(at(name).as_ref(), unit as i32);
         }
         gl.active_texture(glow::TEXTURE0);
-        // egui_glow's viewport is the callback's rect: the quad fills it.
-        gl.uniform_4_f32(at("u_quad").as_ref(), -1.0, -1.0, 1.0, 1.0);
-        let [x, y, w, h] = [
-            view.left_px,
-            view.from_bottom_px,
-            view.width_px,
-            view.height_px,
-        ]
-        .map(|v| v as f32);
-        gl.uniform_4_f32(at("u_rect").as_ref(), x, y, w, h);
-        gl.uniform_2_f32(at("u_size").as_ref(), w, h);
+        // egui_glow's viewport is the callback's rect, which the corners are
+        // measured in.
+        gl.uniform_3_f32_slice(at("u_corners").as_ref(), corners);
+        gl.uniform_2_f32(at("u_size").as_ref(), size.x, size.y);
+        for (name, fit) in ["u_cover_fit", "u_previous_fit"].into_iter().zip(frame.fit) {
+            gl.uniform_2_f32(at(name).as_ref(), fit.x, fit.y);
+        }
         gl.uniform_1_f32(at("u_mix").as_ref(), frame.mix);
         gl.uniform_1_f32(at("u_time").as_ref(), frame.time);
-        for (name, value) in backdrop.uniforms.iter().zip(&frame.values) {
+        for (name, value) in hook.uniforms.iter().zip(&frame.values) {
             gl.uniform_1_f32(at(name).as_ref(), *value);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);

@@ -426,26 +426,45 @@ fn cover_copy_pixels(ui: &Ui, rect: Rect) -> u32 {
 /// loader's bytes may be on their way back from the disk for another size
 /// meanwhile; the copy is the texture egui already holds.
 fn paint_nearest_copy(ui: &Ui, cover: CoverAt<'_>, art: Option<&crate::images::ArtLoader>) -> bool {
-    let Some(art) = art else {
-        return false;
-    };
-    let Some(uri) = art.nearest_copy(cover.url, cover_copy_pixels(ui, cover.rect), cover.filter)
+    let Some(texture) =
+        art.and_then(|art| nearest_texture(ui, cover.url, cover.rect, cover.filter, art))
     else {
         return false;
     };
+    paint_cover_texture(ui, texture, cover.rect, cover.corner, false);
+    true
+}
+
+/// The texture of `url`'s artwork nearest the size of `rect`, if the GPU
+/// already holds one.
+pub(super) fn cover_texture(
+    ui: &Ui,
+    url: &str,
+    rect: Rect,
+    art: &crate::images::ArtLoader,
+) -> Option<egui::load::SizedTexture> {
+    nearest_texture(ui, url, rect, None, art)
+}
+
+fn nearest_texture(
+    ui: &Ui,
+    url: &str,
+    rect: Rect,
+    filter: Option<&crate::css_filter::ColorFilter>,
+    art: &crate::images::ArtLoader,
+) -> Option<egui::load::SizedTexture> {
+    let uri = art.nearest_copy(url, cover_copy_pixels(ui, rect), filter)?;
     let image = egui::Image::new(uri.as_str())
         .texture_options(crate::images::COVER_TEXTURE)
         .show_loading_spinner(false);
-    let Ok(egui::load::TexturePoll::Ready { texture }) =
-        image.load_for_size(ui.ctx(), cover.rect.size())
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
     else {
-        return false;
+        return None;
     };
-    art.touch(cover.url);
+    art.touch(url);
     let [width, height] = [texture.size.x, texture.size.y].map(|side| side.round() as usize);
-    art.note_texture(cover.url, &uri, width, height);
-    paint_cover_texture(ui, texture, cover.rect, cover.corner, false);
-    true
+    art.note_texture(url, &uri, width, height);
+    Some(texture)
 }
 
 /// How long after it was last the playing song's the last song's cover may
@@ -612,16 +631,11 @@ fn paint_cover_url(
     true
 }
 
-fn paint_cover_texture(
-    ui: &Ui,
-    texture: egui::load::SizedTexture,
-    rect: Rect,
-    corner: CornerRadius,
-    shift_thumbnail: bool,
-) {
-    let image_aspect = texture.size.x / texture.size.y;
+/// The middle part of a picture of `size` that covers `rect`.
+pub(super) fn cover_uv(size: Vec2, rect: Rect) -> Rect {
+    let image_aspect = size.x / size.y;
     let rect_aspect = rect.width() / rect.height();
-    let mut uv = if image_aspect > rect_aspect {
+    if image_aspect > rect_aspect {
         let visible_width = rect_aspect / image_aspect;
         let inset = (1.0 - visible_width) / 2.0;
         Rect::from_min_max(pos2(inset, 0.0), pos2(1.0 - inset, 1.0))
@@ -629,7 +643,17 @@ fn paint_cover_texture(
         let visible_height = image_aspect / rect_aspect;
         let inset = (1.0 - visible_height) / 2.0;
         Rect::from_min_max(pos2(0.0, inset), pos2(1.0, 1.0 - inset))
-    };
+    }
+}
+
+fn paint_cover_texture(
+    ui: &Ui,
+    texture: egui::load::SizedTexture,
+    rect: Rect,
+    corner: CornerRadius,
+    shift_thumbnail: bool,
+) {
+    let mut uv = cover_uv(texture.size, rect);
     if shift_thumbnail {
         // TIDAL's larger rendition lands about one thumbnail texel down
         // and right. Crop the preview's last row and column so it starts in

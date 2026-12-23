@@ -52,7 +52,8 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub settings: Vec<ModSetting>,
-    backdrop: Option<BackdropEntry>,
+    backdrop: Option<HookEntry>,
+    cover: Option<HookEntry>,
 }
 
 /// A slider, handed to the mod's shaders as `u_<key>`.
@@ -68,11 +69,12 @@ pub struct ModSetting {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct BackdropEntry {
+/// A part of the app the mod draws.
+struct HookEntry {
     shader: String,
     /// Seconds from one song's cover to the next.
     transition: Option<f32>,
-    /// Lay the app's shading for the text over it. A mod that darkens its
+    /// The backdrop's: lay the app's shading for the text over it. A mod that darkens its
     /// own backdrop turns this off.
     #[serde(default = "yes")]
     shade: bool,
@@ -92,8 +94,9 @@ pub struct Shader {
     pub error: OnceLock<String>,
 }
 
+/// What draws a part of the app.
 #[derive(Debug)]
-pub struct Backdrop {
+pub struct Hook {
     pub shader: Shader,
     pub transition: Option<f32>,
     pub shade: bool,
@@ -104,7 +107,16 @@ pub struct Backdrop {
 #[derive(Debug)]
 pub struct Mod {
     pub manifest: Manifest,
-    pub backdrop: Option<Arc<Backdrop>>,
+    /// Behind the now-playing view.
+    pub backdrop: Option<Arc<Hook>>,
+    /// The now-playing cover, while it changes.
+    pub cover: Option<Arc<Hook>>,
+}
+
+impl Mod {
+    pub fn hooks(&self) -> impl Iterator<Item = &Arc<Hook>> {
+        self.backdrop.iter().chain(&self.cover)
+    }
 }
 
 /// A folder in the mods folder, and the mod in it or why it has none.
@@ -139,27 +151,32 @@ fn load(dir: &Path) -> Result<Mod, String> {
     let manifest: Manifest =
         serde_json::from_str(&read(dir, "mod.json")?).map_err(|e| format!("mod.json: {e}"))?;
     check(&manifest)?;
-    let backdrop = match &manifest.backdrop {
-        Some(entry) => {
-            static SERIAL: AtomicU64 = AtomicU64::new(0);
-            Some(Arc::new(Backdrop {
-                shader: Shader {
-                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
-                    source: read(dir, &entry.shader)?,
-                    error: OnceLock::new(),
-                },
-                transition: entry.transition,
-                shade: entry.shade,
-                uniforms: manifest
-                    .settings
-                    .iter()
-                    .map(|setting| format!("u_{}", setting.key))
-                    .collect(),
-            }))
-        }
-        None => None,
+    let hook = |entry: &Option<HookEntry>| -> Result<Option<Arc<Hook>>, String> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(Hook {
+            shader: Shader {
+                serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                source: read(dir, &entry.shader)?,
+                error: OnceLock::new(),
+            },
+            transition: entry.transition,
+            shade: entry.shade,
+            uniforms: manifest
+                .settings
+                .iter()
+                .map(|setting| format!("u_{}", setting.key))
+                .collect(),
+        })))
     };
-    Ok(Mod { manifest, backdrop })
+    let (backdrop, cover) = (hook(&manifest.backdrop)?, hook(&manifest.cover)?);
+    Ok(Mod {
+        manifest,
+        backdrop,
+        cover,
+    })
 }
 
 /// Refuses a file name that could lead out of the mod's folder.
@@ -219,8 +236,10 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("mod.json: setting {key:?} has no valid range"));
         }
     }
-    if let Some(seconds) = manifest.backdrop.as_ref().and_then(|b| b.transition)
-        && !(0.0..=MAX_TRANSITION).contains(&seconds)
+    if manifest
+        .hooks()
+        .filter_map(|entry| entry.transition)
+        .any(|seconds| !(0.0..=MAX_TRANSITION).contains(&seconds))
     {
         return Err(format!(
             "mod.json: transition must be 0 to {MAX_TRANSITION} seconds"
@@ -232,7 +251,11 @@ fn check(manifest: &Manifest) -> Result<(), String> {
 impl Manifest {
     /// The files it names, besides itself.
     fn files(&self) -> impl Iterator<Item = &str> {
-        self.backdrop.iter().map(|entry| entry.shader.as_str())
+        self.hooks().map(|entry| entry.shader.as_str())
+    }
+
+    fn hooks(&self) -> impl Iterator<Item = &HookEntry> {
+        self.backdrop.iter().chain(&self.cover)
     }
 }
 
@@ -254,17 +277,23 @@ impl ModSettings {
             .clamp(setting.min, setting.max)
     }
 
-    /// Turns mod `id` on or off. One mod draws the backdrop, so turning one
-    /// on that does turns off any other that does.
+    /// Turns mod `id` on or off. One mod draws a part of the app, so turning
+    /// one on turns off any other that draws a part it does.
     pub fn set_enabled(&mut self, mods: &[Found], id: &str, on: bool) {
         if !on {
             self.enabled.remove(id);
             return;
         }
-        let draws = |entry: &Found| entry.found.as_ref().is_ok_and(|m| m.backdrop.is_some());
-        if mods.iter().any(|entry| entry.id == id && draws(entry)) {
-            for other in mods.iter().filter(|entry| draws(entry)) {
-                self.enabled.remove(&other.id);
+        let draws = |entry: &Found| match &entry.found {
+            Ok(found) => (found.backdrop.is_some(), found.cover.is_some()),
+            Err(_) => (false, false),
+        };
+        if let Some((backdrop, cover)) = mods.iter().find(|entry| entry.id == id).map(draws) {
+            for other in mods {
+                let (its_backdrop, its_cover) = draws(other);
+                if backdrop && its_backdrop || cover && its_cover {
+                    self.enabled.remove(&other.id);
+                }
             }
         }
         self.enabled.insert(id.to_owned());
@@ -272,20 +301,33 @@ impl ModSettings {
 
     /// The backdrop the turned-on mod draws and its settings' values, or
     /// `None` where the app draws its own: no such mod, or a broken shader.
-    pub fn backdrop(&self, mods: &[Found]) -> Option<(Arc<Backdrop>, Vec<f32>)> {
+    pub fn backdrop(&self, mods: &[Found]) -> Option<(Arc<Hook>, Vec<f32>)> {
+        self.hook(mods, |found| found.backdrop.as_ref())
+    }
+
+    /// [`Self::backdrop`], for the change of cover.
+    pub fn cover(&self, mods: &[Found]) -> Option<(Arc<Hook>, Vec<f32>)> {
+        self.hook(mods, |found| found.cover.as_ref())
+    }
+
+    fn hook(
+        &self,
+        mods: &[Found],
+        pick: fn(&Mod) -> Option<&Arc<Hook>>,
+    ) -> Option<(Arc<Hook>, Vec<f32>)> {
         mods.iter()
             .filter(|entry| self.enabled.contains(&entry.id))
             .find_map(|entry| {
                 let found = entry.found.as_ref().ok()?;
-                let backdrop = found.backdrop.as_ref()?;
-                backdrop.shader.error.get().is_none().then(|| {
+                let hook = pick(found)?;
+                hook.shader.error.get().is_none().then(|| {
                     let values = found
                         .manifest
                         .settings
                         .iter()
                         .map(|setting| self.value(&entry.id, setting))
                         .collect();
-                    (Arc::clone(backdrop), values)
+                    (Arc::clone(hook), values)
                 })
             })
     }
@@ -294,6 +336,32 @@ impl ModSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_a_mod_on_turns_off_only_those_that_draw_the_same_part() {
+        let root = crate::paths::unique_test_dir("mods-parts");
+        for (id, parts) in [
+            ("back", r#""backdrop": {"shader": "a.frag"}"#),
+            ("cover", r#""cover": {"shader": "a.frag", "transition": 3}"#),
+            (
+                "both",
+                r#""backdrop": {"shader": "a.frag"}, "cover": {"shader": "a.frag"}"#,
+            ),
+        ] {
+            write(&root, id, &format!(r#"{{"api": 1, "name": "x", {parts}}}"#));
+        }
+        let mods = scan(&root);
+        let mut settings = ModSettings::default();
+        settings.set_enabled(&mods, "back", true);
+        settings.set_enabled(&mods, "cover", true);
+        assert_eq!(settings.enabled.len(), 2, "each draws its own part");
+        assert_eq!(settings.cover(&mods).unwrap().0.transition, Some(3.0));
+        settings.set_enabled(&mods, "both", true);
+        assert_eq!(settings.enabled.iter().collect::<Vec<_>>(), ["both"]);
+        settings.set_enabled(&mods, "cover", true);
+        assert_eq!(settings.enabled.iter().collect::<Vec<_>>(), ["cover"]);
+        assert!(settings.backdrop(&mods).is_none());
+    }
 
     fn write(root: &Path, id: &str, manifest: &str) {
         let dir = root.join(id);
