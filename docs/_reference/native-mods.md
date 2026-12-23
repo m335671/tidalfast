@@ -35,6 +35,7 @@ use mods you trust.
 | `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out) |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
 | `player_bar` | Optional: a look for the player bar, see below. No shader |
+| `lyrics` | Optional: a look for the now-playing view's lyrics, see below. No shader |
 
 To publish a mod, put its folder anywhere that serves files over HTTPS. The
 folder's name is the mod's name on disk: letters, digits, `-`, `_` and dots.
@@ -80,6 +81,24 @@ Each value is a number or the `key` of the setting that holds it:
 | `radius` | How round its corners are, in points, 0 to 64 (0 when left out) |
 
 A TidaLuna theme that styles the bar goes first.
+
+## Lyrics
+
+`lyrics` changes the words in the now-playing view. The lyrics panel and compact
+mode keep their own look. Each value is a number or the `key` of the setting
+that holds it, and each can be left out:
+
+| Field | |
+| --- | --- |
+| `size` | The words' size, in percent of Tidalfast's own, 50 to 200 (100 when left out) |
+| `glow` | How strongly the line being sung glows, 0 to 100 (0 when left out) |
+| `shift` | How far that line moves in from the edge, in points, 0 to 64 (0 when left out) |
+| `blur` | How blurred the furthest lines are, in percent of the letters' size, 0 to 20 (0 when left out). Nearer lines are blurred less, and none while you scroll by hand |
+| `unsung_opacity` | How opaque the other lines are, in percent, 10 to 100 (55 when left out) |
+| `unsung_size` | How large they are beside it, in percent, 50 to 100 (90 when left out) |
+| `cascade` | `true` to move to the next line one line after another (`false` when left out). This one is not a setting's `key` |
+
+All but `size` are for lyrics with timing.
 
 ## Cover
 

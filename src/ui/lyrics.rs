@@ -301,7 +301,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
             if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim);
+                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim, Default::default());
             }
             crate::autoscroll::row(ui, &response);
             if lyrics.synced
@@ -348,7 +348,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         app.lyrics_following,
         scroll.state.offset.y,
         target,
-        max,
+        (scroll.inner_rect.height(), max),
+        None,
     );
     if verdict.paused_by_hand {
         app.lyrics_following = false;
@@ -461,7 +462,9 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     let following = app.lyrics_following && !manual_scroll;
     let mut target = None;
     // TIDAL: 40 points across a 740-point column.
-    let size = (ui.available_width() * 0.054).clamp(28.0, 42.0);
+    let look = app.settings.mods.lyrics(&app.mods);
+    let size =
+        (ui.available_width() * 0.054).clamp(28.0, 42.0) * look.map_or(1.0, |look| look.size);
     // All lines keep the same font metrics so highlighting cannot rewrap the
     // words; the current one is drawn full size and opaque, the rest a
     // little smaller and fainter, easing between the two (see
@@ -473,6 +476,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     if let Some(offset) = lyrics_follow::offset(ui.ctx(), scope) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
+    let cascade = lyrics_follow::cascade(ui.ctx(), scope);
     // A plugin scrolled the lyrics box (`scrollTo` on
     // `[data-test=now-playing-lyrics]`, as lyrics plugins that place the sung
     // line themselves do): the view goes there, and that is not the reader
@@ -552,11 +556,30 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 lyrics_follow::LineStyle::settled(true)
             };
-            let dim = if lyrics.synced {
+            let mut dim = if lyrics.synced {
                 lyrics_follow::blur_dimming(ui.ctx(), scope, index, active, following)
             } else {
                 1.0
             };
+            let mut style = style;
+            let mut softness = lyrics_follow::Softness::default();
+            let mut shift = 0.0;
+            if let Some(look) = look.filter(|_| lyrics.synced) {
+                let lit = style.lit();
+                let between = |unsung: f32| unsung + (1.0 - unsung) * lit;
+                style = lyrics_follow::LineStyle {
+                    scale: between(look.unsung_size),
+                    opacity: between(look.unsung_opacity),
+                };
+                // The mod's blur, or its choice of none, stands for this.
+                dim = 1.0;
+                shift = look.shift * lit;
+                softness = lyrics_follow::Softness::glow(look.glow, size);
+                softness.glow_opacity *= lit;
+                softness.blur = look.blur
+                    * size
+                    * lyrics_follow::blur_share(ui.ctx(), scope, index, active, following);
+            }
             let color = palette.text;
             let font = theme::bold(size);
             // A timed line with no words is the band playing on.
@@ -588,16 +611,19 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 text.as_ref(),
                 font,
                 color,
-                ui.available_width(),
+                // Room to move in without wrapping anew.
+                ui.available_width() - look.map_or(0.0, |look| look.shift),
                 usize::MAX,
                 None,
             );
-            let center = ui.cursor().top() + galley.size().y * 0.5;
+            let glide = cascade.map_or(0.0, |cascade| cascade.left(index));
+            let center = ui.cursor().top() + glide + galley.size().y * 0.5;
             let edge = ((center - viewport.top()).min(viewport.bottom() - center) / (size * 2.0))
                 .clamp(0.0, 1.0);
             let rtl = crate::bidi::is_rtl(text.as_ref());
-            let (rect, response) =
+            let (place, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
+            let rect = place.translate(egui::vec2(if rtl { -shift } else { shift }, glide));
             if let Some(key) = line_key.as_deref().filter(|_| selectable) {
                 let at = crate::bidi::galley_pos(rect, &galley);
                 let anchor_x = if rtl { rect.right() } else { rect.left() };
@@ -663,6 +689,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     style,
                     rtl,
                     dim * edge * edge * (3.0 - 2.0 * edge),
+                    softness,
                 );
             }
             if lyrics.synced
@@ -673,7 +700,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 app.actions.push(Action::FollowLyrics);
             }
             if is_active {
-                target = Some(rect.top() - origin - viewport.height() * SUNG_LINE_AT);
+                target = Some(place.top() - origin - viewport.height() * SUNG_LINE_AT);
             }
             if let Some(key) = &line_key {
                 let shown = ui.clip_rect().intersects(rect);
@@ -768,7 +795,8 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         following && plugin_top.is_none(),
         scroll.state.offset.y,
         target,
-        max,
+        (viewport.height(), max),
+        active.filter(|_| look.is_some_and(|look| look.cascade)),
     );
     if (manual_scroll || verdict.paused_by_hand) && app.lyrics_following {
         app.actions.push(Action::PauseLyricsFollow);

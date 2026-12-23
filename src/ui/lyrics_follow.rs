@@ -104,6 +104,80 @@ pub fn blur_dimming(
     )
 }
 
+/// How far line `index` is blurred by a mod whose furthest lines are at 1,
+/// moving with the line. Radiant Lyrics' steps: half as much beside the
+/// `active` line, then five and six sevenths. Nothing is blurred before the
+/// first line or while the reader looks around.
+pub fn blur_share(
+    ctx: &Context,
+    scope: Id,
+    index: usize,
+    active: Option<usize>,
+    following: bool,
+) -> f32 {
+    let target = match active.filter(|_| following).map(|at| index.abs_diff(at)) {
+        None | Some(0) => 0.0,
+        Some(1) => 3.5 / 7.0,
+        Some(2) => 5.0 / 7.0,
+        Some(3) => 6.0 / 7.0,
+        Some(_) => 1.0,
+    };
+    motion::value(
+        ctx,
+        scope.with(("line-soft", index)),
+        target,
+        tidal::LYRICS_LINE,
+    )
+}
+
+/// What a mod adds to a line: a blur of the words, and a glow behind them.
+/// Both spreads are a Gaussian's, in points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Softness {
+    pub blur: f32,
+    pub glow: f32,
+    pub glow_opacity: f32,
+}
+
+impl Softness {
+    /// Radiant Lyrics' glow of strength `glow` (0 to 1) for letters `size` high.
+    pub fn glow(glow: f32, size: f32) -> Self {
+        let amount = glow * 5.0;
+        // CSS counts a shadow's blur as twice the Gaussian's spread.
+        let spread = 0.3 * (0.6 + 0.4 * amount).min(2.5) / 2.0;
+        Self {
+            blur: 0.0,
+            glow: spread * size,
+            glow_opacity: (0.45 * amount).min(1.0),
+        }
+    }
+}
+
+/// The most copies that make up a glow, and a blur.
+const GLOW_COPIES: f32 = 80.0;
+const BLUR_COPIES: f32 = 16.0;
+
+/// `text` spread by a Gaussian of `spread` points: up to `most` faint copies
+/// of it, placed as thickly as the Gaussian is high, which together are as
+/// opaque as `opacity`.
+fn spread_text(text: &TextShape, spread: f32, opacity: f32, most: f32) -> Vec<Shape> {
+    let opacity = opacity.clamp(0.0, 0.99);
+    // A copy fainter than this is lost to the screen's 256 steps.
+    let copies = (opacity * 255.0 / 2.0).min(most).floor();
+    // Laid over one another they hide 1 - (1 - each)^copies.
+    let each = 1.0 - (1.0 - opacity).powf(1.0 / copies.max(1.0));
+    (0..copies as usize)
+        .map(|i| {
+            let out = spread * (-2.0 * (1.0 - (i as f32 + 0.5) / copies).ln()).sqrt();
+            // The golden angle leaves no gap and no pattern.
+            let turn = Vec2::angled(i as f32 * 2.399_963);
+            let mut copy = text.clone().with_opacity_factor(each);
+            copy.pos += turn * out;
+            Shape::Text(copy)
+        })
+        .collect()
+}
+
 /// Draws `galley` at `rect` scaled by `style` around the middle of the
 /// start edge (left, or right for right-to-left text), faded by
 /// `style.opacity * extra`.
@@ -114,26 +188,95 @@ pub fn paint_line(
     style: LineStyle,
     rtl: bool,
     extra: f32,
+    softness: Softness,
 ) {
     let origin = Pos2::new(
         if rtl { rect.right() } else { rect.left() },
         rect.center().y,
     );
-    let mut shape = Shape::Text(
-        TextShape::new(
-            crate::bidi::galley_pos(rect, &galley),
-            galley,
-            Color32::WHITE,
-        )
-        .with_opacity_factor((style.opacity * extra).clamp(0.0, 1.0)),
-    );
+    let opacity = (style.opacity * extra).clamp(0.0, 1.0);
+    let mut shape = TextShape::new(
+        crate::bidi::galley_pos(rect, &galley),
+        galley,
+        Color32::WHITE,
+    )
+    .with_opacity_factor(opacity);
     if style.scale != 1.0 {
         shape.transform(egui::emath::TSTransform::new(
             origin.to_vec2() * (1.0 - style.scale),
             style.scale,
         ));
     }
-    ui.painter().add(shape);
+    let painter = ui.painter();
+    painter.extend(spread_text(
+        &shape,
+        softness.glow,
+        softness.glow_opacity * opacity,
+        GLOW_COPIES,
+    ));
+    // Less than half a pixel does not show.
+    if softness.blur * ui.ctx().pixels_per_point() > 0.5 {
+        painter.extend(spread_text(&shape, softness.blur, opacity, BLUR_COPIES));
+    } else {
+        painter.add(shape);
+    }
+}
+
+/// Radiant Lyrics' move to the next line: each line glides there on its own,
+/// a moment after the one above, goes a hair past and settles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cascade {
+    /// The line it moves to, which goes first with those above it.
+    line: usize,
+    /// How far the view moved.
+    by: f32,
+    /// When it is first drawn, then how long ago that was.
+    since: Option<f64>,
+    age: f32,
+}
+
+impl Cascade {
+    const RISE: f32 = 0.35;
+    const SETTLE: f32 = 0.525;
+    const STEP: f32 = 0.035;
+    const PEAK: f32 = 1.005;
+    /// Lines this far below the current one are out of view.
+    const LINES: usize = 20;
+
+    /// How far line `index` still is below its place.
+    pub fn left(&self, index: usize) -> f32 {
+        let wait = index.saturating_sub(self.line).min(Self::LINES) as f32 * Self::STEP;
+        let t = (self.age - wait).max(0.0);
+        let there = if t <= Self::RISE {
+            Self::PEAK * motion::Bezier(0.41, 0.0, 0.12, 0.99).at(t / Self::RISE)
+        } else {
+            let settled = ((t - Self::RISE) / Self::SETTLE).min(1.0);
+            1.0 + (Self::PEAK - 1.0) * 0.5 * (1.0 + (std::f32::consts::PI * settled).cos())
+        };
+        self.by * (1.0 - there)
+    }
+
+    fn done(&self) -> bool {
+        self.age >= Self::RISE + Self::SETTLE + Self::LINES as f32 * Self::STEP
+    }
+}
+
+/// The cascade under way in the lyrics under `scope`. Call it once a frame,
+/// with [`offset`].
+pub fn cascade(ctx: &Context, scope: Id) -> Option<Cascade> {
+    let now = ctx.input(|input| input.time);
+    let cascade = ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<State>(state_id(scope));
+        if let Some(cascade) = &mut state.cascade {
+            cascade.age = (now - *cascade.since.get_or_insert(now)) as f32;
+        }
+        state.cascade = state.cascade.filter(|cascade| !cascade.done());
+        state.cascade
+    });
+    if cascade.is_some() {
+        ctx.request_repaint();
+    }
+    cascade
 }
 
 /// The scroll glide towards the current line.
@@ -202,6 +345,9 @@ struct State {
     pending: Option<f32>,
     /// The `ScrollArea` the view was last drawn in.
     area: Option<Id>,
+    /// The line last moved to, and the move, where lines cascade.
+    line: Option<usize>,
+    cascade: Option<Cascade>,
 }
 
 /// What a frame of following found.
@@ -226,12 +372,15 @@ pub fn offset(ctx: &Context, scope: Id) -> Option<f32> {
 
 /// Called after the lyrics `ScrollArea` is drawn. `target` is the offset that
 /// puts the current line at its resting place (None while there is none to
-/// follow), `max` the furthest the view can scroll, `actual` where it is.
+/// follow), `view` how high the view is and `max` the furthest it can
+/// scroll, `actual` where it is.
 /// `area` is the `ScrollArea`'s id: the view moves between layers as it
 /// slides in (the now-playing view is drawn on its own layer until it covers
 /// the window), which gives the area a new id and a new state at offset 0.
 /// That is not the reader scrolling, so the view is placed again at once
-/// instead of pausing following.
+/// instead of pausing following. `cascade_to` is the current line where a mod
+/// has the lines cascade: the view then jumps and [`cascade`] moves the lines.
+#[expect(clippy::too_many_arguments, reason = "one frame's scroll, as drawn")]
 pub fn after(
     ctx: &Context,
     scope: Id,
@@ -239,7 +388,8 @@ pub fn after(
     following: bool,
     actual: f32,
     target: Option<f32>,
-    max: f32,
+    (view, max): (f32, f32),
+    cascade_to: Option<usize>,
 ) -> Verdict {
     let dt = ctx.input(|input| input.stable_dt);
     let reduced = motion::reduced(ctx);
@@ -252,19 +402,40 @@ pub fn after(
         if state.area.replace(area).is_some_and(|was| was != area) {
             state.spring.release();
             state.placed = false;
+            state.cascade = None;
         }
         if !following {
             state.spring.release();
+            state.cascade = None;
             return;
         }
         if state.spring.moved_by_hand(actual) {
             state.spring.release();
+            state.cascade = None;
             verdict.paused_by_hand = true;
             return;
         }
         let Some(target) = target else { return };
         let target = target.clamp(0.0, max.max(0.0));
-        let immediate = reduced || !state.placed || unseen;
+        let mut immediate = reduced || !state.placed || unseen;
+        if let Some(line) = cascade_to {
+            // The lines reach one place before they set off for the next.
+            if state.cascade.is_some_and(|c| c.age < Cascade::RISE) && !immediate {
+                return;
+            }
+            let by = target - actual;
+            // Far away there is nothing to follow with the eye: the view glides.
+            let near = by.abs() <= 2.0 * view;
+            if state.line.replace(line) != Some(line) && !immediate && near {
+                state.cascade = (by.abs() >= MOVED_BY_HAND).then_some(Cascade {
+                    line,
+                    by,
+                    since: None,
+                    age: 0.0,
+                });
+                immediate = true;
+            }
+        }
         state.pending = state.spring.follow(actual, target, dt, immediate);
         state.placed = true;
         // An offset to put on the view is put there next frame.
@@ -426,7 +597,16 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 let _ = offset(ctx, scope);
-                verdict = after(ctx, scope, area, true, actual, Some(92.0), 5000.0);
+                verdict = after(
+                    ctx,
+                    scope,
+                    area,
+                    true,
+                    actual,
+                    Some(92.0),
+                    (600.0, 5000.0),
+                    None,
+                );
             });
             output.textures_delta.clear();
             verdict
@@ -457,6 +637,80 @@ mod tests {
         let fast = a.follow(0.0, 100.0, 1.0 / 30.0, false);
         let slow = b.follow(0.0, 100.0, 2.0, false);
         assert_eq!(fast, slow);
+    }
+
+    #[test]
+    fn a_cascade_jumps_the_view_and_brings_the_lines_in_one_after_another() {
+        let ctx = Context::default();
+        let (scope, area) = (Id::new("cascade"), Id::new("area"));
+        let mut view = 0.0;
+        let mut frame = |time: f64, line: usize, target: f32| {
+            let mut left = [0.0; 2];
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx();
+                view = offset(ctx, scope).unwrap_or(view);
+                let cascade = cascade(ctx, scope);
+                left = [line, line + 2].map(|i| cascade.map_or(0.0, |c| c.left(i)));
+                let paused = after(
+                    ctx,
+                    scope,
+                    area,
+                    true,
+                    view,
+                    Some(target),
+                    (600.0, 5000.0),
+                    Some(line),
+                );
+                assert!(!paused.paused_by_hand);
+            });
+            output.textures_delta.clear();
+            (view, left)
+        };
+        frame(0.0, 0, 100.0);
+        assert_eq!(frame(0.1, 0, 100.0), (100.0, [0.0; 2]), "placed at once");
+        frame(0.2, 1, 180.0);
+        assert_eq!(
+            frame(0.3, 1, 180.0),
+            (180.0, [80.0; 2]),
+            "the view is there, the lines look as they did"
+        );
+        let (_, [current, below]) = frame(0.45, 1, 180.0);
+        assert!(current < below && below < 80.0, "{current} {below}");
+        // The next line comes too soon and waits.
+        assert_eq!(frame(0.5, 2, 260.0).0, 180.0);
+        frame(0.7, 2, 260.0);
+        assert_eq!(frame(0.75, 2, 260.0), (260.0, [80.0; 2]));
+        assert_eq!(frame(3.0, 2, 260.0), (260.0, [0.0; 2]));
+    }
+
+    #[test]
+    fn spread_text_is_as_opaque_as_asked_and_nothing_when_unseen() {
+        let ctx = Context::default();
+        let mut text = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap("a".into(), egui::FontId::default(), Color32::WHITE);
+            text = Some(TextShape::new(Pos2::ZERO, galley, Color32::WHITE));
+        });
+        output.textures_delta.clear();
+        let text = text.unwrap();
+        for opacity in [0.1, 0.4, 0.9] {
+            let shapes = spread_text(&text, 5.0, opacity, GLOW_COPIES);
+            let through: f32 = shapes
+                .iter()
+                .map(|shape| match shape {
+                    Shape::Text(copy) => 1.0 - copy.opacity_factor,
+                    _ => panic!("not text"),
+                })
+                .product();
+            assert!((1.0 - through - opacity).abs() < 0.001);
+        }
+        assert!(spread_text(&text, 5.0, 0.0, GLOW_COPIES).is_empty());
     }
 
     #[test]

@@ -28,6 +28,10 @@ const MAX_TRANSITION: f32 = 15.0;
 const MAX_BAR_GAP: f32 = 64.0;
 /// The most the page is blurred under the player bar, in points.
 const MAX_BAR_BLUR: f32 = 100.0;
+/// The furthest the line being sung moves in, in points.
+const MAX_LYRICS_SHIFT: f32 = 64.0;
+/// The most a line of lyrics is blurred, in percent of its letters' size.
+const MAX_LYRICS_BLUR: f32 = 20.0;
 
 /// What Settings saves of mods, by the mods' folder names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +64,7 @@ pub struct Manifest {
     backdrop: Option<HookEntry>,
     cover: Option<HookEntry>,
     player_bar: Option<BarEntry>,
+    lyrics: Option<LyricsEntry>,
 }
 
 /// A slider, handed to the mod's shaders as `u_<key>`.
@@ -83,9 +88,9 @@ enum Amount {
 }
 
 impl Amount {
-    /// Whether it stays from 0 to `max` wherever `settings` are put.
-    fn within(&self, max: f32, settings: &[ModSetting]) -> bool {
-        let allowed = 0.0..=max;
+    /// Whether it stays from `min` to `max` wherever `settings` are put.
+    fn within(&self, min: f32, max: f32, settings: &[ModSetting]) -> bool {
+        let allowed = min..=max;
         match self {
             Self::Fixed(value) => allowed.contains(value),
             Self::Setting(key) => settings
@@ -123,6 +128,54 @@ struct BarEntry {
     /// How much what lies under it is blurred, in points.
     #[serde(default = "none")]
     blur: Amount,
+}
+
+/// The words of the now-playing view.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+struct LyricsEntry {
+    /// Percent of the app's own size.
+    size: Amount,
+    /// How strongly the line being sung glows, from 0 to 100.
+    glow: Amount,
+    /// How far the line being sung moves in from the edge, in points.
+    shift: Amount,
+    /// How blurred the lines furthest from it are, in percent of the letters' size.
+    blur: Amount,
+    /// How opaque, and how large beside it, the other lines are, in percent.
+    unsung_opacity: Amount,
+    unsung_size: Amount,
+    /// Move to the next line one line after another, not all at once.
+    cascade: bool,
+}
+
+impl Default for LyricsEntry {
+    fn default() -> Self {
+        use crate::ui::lyrics_follow::{LINE_OPACITY_INACTIVE, LINE_SCALE_INACTIVE};
+        Self {
+            size: Amount::Fixed(100.0),
+            glow: none(),
+            shift: none(),
+            blur: none(),
+            unsung_opacity: Amount::Fixed(LINE_OPACITY_INACTIVE * 100.0),
+            unsung_size: Amount::Fixed(LINE_SCALE_INACTIVE * 100.0),
+            cascade: false,
+        }
+    }
+}
+
+/// The look of the now-playing view's words, as the mod's settings stand.
+/// All but `shift` are fractions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricsLook {
+    pub size: f32,
+    pub glow: f32,
+    /// In points.
+    pub shift: f32,
+    pub blur: f32,
+    pub unsung_opacity: f32,
+    pub unsung_size: f32,
+    pub cascade: bool,
 }
 
 fn none() -> Amount {
@@ -315,19 +368,29 @@ fn check(manifest: &Manifest) -> Result<(), String> {
     }
     let transitions = manifest
         .hooks()
-        .filter_map(|hook| Some(("transition", hook.transition.as_ref()?, MAX_TRANSITION)));
+        .filter_map(|hook| Some(("transition", hook.transition.as_ref()?, 0.0, MAX_TRANSITION)));
     let bar = manifest.player_bar.iter().flat_map(|bar| {
         [
-            ("radius", &bar.radius, MAX_BAR_GAP),
-            ("spacing", &bar.spacing, MAX_BAR_GAP),
-            ("tint", &bar.tint, 100.0),
-            ("blur", &bar.blur, MAX_BAR_BLUR),
+            ("radius", &bar.radius, 0.0, MAX_BAR_GAP),
+            ("spacing", &bar.spacing, 0.0, MAX_BAR_GAP),
+            ("tint", &bar.tint, 0.0, 100.0),
+            ("blur", &bar.blur, 0.0, MAX_BAR_BLUR),
         ]
     });
-    for (name, amount, max) in transitions.chain(bar) {
-        if !amount.within(max, &manifest.settings) {
+    let lyrics = manifest.lyrics.iter().flat_map(|lyrics| {
+        [
+            ("size", &lyrics.size, 50.0, 200.0),
+            ("glow", &lyrics.glow, 0.0, 100.0),
+            ("shift", &lyrics.shift, 0.0, MAX_LYRICS_SHIFT),
+            ("blur", &lyrics.blur, 0.0, MAX_LYRICS_BLUR),
+            ("unsung_opacity", &lyrics.unsung_opacity, 10.0, 100.0),
+            ("unsung_size", &lyrics.unsung_size, 50.0, 100.0),
+        ]
+    });
+    for (name, amount, min, max) in transitions.chain(bar).chain(lyrics) {
+        if !amount.within(min, max, &manifest.settings) {
             return Err(format!(
-                "mod.json: {name} must be 0 to {max}, or a setting that is"
+                "mod.json: {name} must be {min} to {max}, or a setting that is"
             ));
         }
     }
@@ -375,8 +438,9 @@ impl ModSettings {
                 found.backdrop.is_some(),
                 found.cover.is_some(),
                 found.manifest.player_bar.is_some(),
+                found.manifest.lyrics.is_some(),
             ],
-            Err(_) => [false; 3],
+            Err(_) => [false; 4],
         };
         if let Some(parts) = mods.iter().find(|entry| entry.id == id).map(draws) {
             for other in mods {
@@ -401,24 +465,51 @@ impl ModSettings {
 
     /// The look the turned-on mod gives the player bar.
     pub fn bar(&self, mods: &[Found]) -> Option<BarLook> {
+        self.look(mods, |manifest, value| {
+            let bar = manifest.player_bar.as_ref()?;
+            Some(BarLook {
+                radius: value(&bar.radius),
+                spacing: value(&bar.spacing),
+                tint: value(&bar.tint) / 100.0,
+                blur: value(&bar.blur),
+            })
+        })
+    }
+
+    /// The look the turned-on mod gives the now-playing view's words.
+    pub fn lyrics(&self, mods: &[Found]) -> Option<LyricsLook> {
+        self.look(mods, |manifest, value| {
+            let lyrics = manifest.lyrics.as_ref()?;
+            Some(LyricsLook {
+                size: value(&lyrics.size) / 100.0,
+                glow: value(&lyrics.glow) / 100.0,
+                shift: value(&lyrics.shift),
+                blur: value(&lyrics.blur) / 100.0,
+                unsung_opacity: value(&lyrics.unsung_opacity) / 100.0,
+                unsung_size: value(&lyrics.unsung_size) / 100.0,
+                cascade: lyrics.cascade,
+            })
+        })
+    }
+
+    /// What `read` makes of the first turned-on mod that has it, given what
+    /// each [`Amount`] stands at.
+    fn look<T>(
+        &self,
+        mods: &[Found],
+        read: impl Fn(&Manifest, &dyn Fn(&Amount) -> f32) -> Option<T>,
+    ) -> Option<T> {
         mods.iter()
             .filter(|entry| self.enabled.contains(&entry.id))
             .find_map(|entry| {
                 let manifest = &entry.found.as_ref().ok()?.manifest;
-                let bar = manifest.player_bar.as_ref()?;
-                let value = |amount: &Amount| match amount {
+                read(manifest, &|amount| match amount {
                     Amount::Fixed(value) => *value,
                     Amount::Setting(key) => manifest
                         .settings
                         .iter()
                         .find(|setting| setting.key == *key)
                         .map_or(0.0, |setting| self.value(&entry.id, setting)),
-                };
-                Some(BarLook {
-                    radius: value(&bar.radius),
-                    spacing: value(&bar.spacing),
-                    tint: value(&bar.tint) / 100.0,
-                    blur: value(&bar.blur),
                 })
             })
     }
@@ -518,6 +609,45 @@ mod tests {
                 spacing: 20.0,
                 tint: 0.5,
                 blur: 15.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_mod_gives_the_lyrics_a_look_and_the_rest_stays_the_apps_own() {
+        let root = crate::paths::unique_test_dir("mods-lyrics");
+        for (id, lyrics) in [
+            ("a", r#"{"size": "big", "glow": 30, "cascade": true}"#),
+            ("tiny", r#"{"size": 10}"#),
+            ("smeared", r#"{"blur": 90}"#),
+        ] {
+            write(
+                &root,
+                id,
+                &format!(
+                    r#"{{"api": 1, "name": "x", "lyrics": {lyrics},
+                    "settings": [{{"key": "big", "label": "l", "min": 50, "max": 200, "default": 150}}]}}"#
+                ),
+            );
+        }
+        let mods = scan(&root);
+        for entry in &mods {
+            assert_eq!(entry.found.is_ok(), entry.id == "a", "{}", entry.id);
+        }
+        let mut settings = ModSettings::default();
+        assert_eq!(settings.lyrics(&mods), None);
+        settings.set_enabled(&mods, "a", true);
+        assert_eq!(settings.bar(&mods), None);
+        assert_eq!(
+            settings.lyrics(&mods),
+            Some(LyricsLook {
+                size: 1.5,
+                glow: 0.3,
+                shift: 0.0,
+                blur: 0.0,
+                unsung_opacity: 0.55,
+                unsung_size: 0.9,
+                cascade: true,
             })
         );
     }
