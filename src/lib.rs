@@ -51,6 +51,7 @@ pub mod mac_notch;
 #[cfg(target_os = "macos")]
 pub mod mac_touchbar_crash_guard;
 pub mod model;
+pub mod mods;
 pub mod motion;
 pub mod notch;
 pub mod occlusion;

@@ -163,7 +163,7 @@ pub fn shape(
 
 /// The GLSL header for `gl`, or `None` when it is older than OpenGL 3 or
 /// GLES 3 (no `gl_VertexID`, no framebuffer blits).
-fn shader_header(gl: &glow::Context) -> Option<&'static str> {
+pub(super) fn shader_header(gl: &glow::Context) -> Option<&'static str> {
     let v = gl.version();
     if v.is_embedded {
         (v.major >= 3).then_some("#version 300 es\nprecision highp float;\nprecision highp int;\n")
@@ -294,12 +294,12 @@ struct Gpu {
 
 /// Per-context cache keyed by `Weak<C>` so destroyed viewports are pruned
 /// automatically and freed context addresses can never alias new contexts.
-struct ContextCache<C, V> {
+pub(super) struct ContextCache<C, V> {
     entries: Vec<(Weak<C>, V)>,
 }
 
 impl<C, V> ContextCache<C, V> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
@@ -309,7 +309,7 @@ impl<C, V> ContextCache<C, V> {
         self.entries.retain(|(w, _)| w.upgrade().is_some());
     }
 
-    fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
+    pub(super) fn get_or_insert_with(&mut self, ctx: &Arc<C>, init: impl FnOnce() -> V) -> &mut V {
         self.prune();
         let weak = Arc::downgrade(ctx);
         if let Some(pos) = self.entries.iter().position(|(w, _)| w.ptr_eq(&weak)) {
@@ -324,18 +324,27 @@ impl<C, V> ContextCache<C, V> {
 /// window's), made on first use; `None` where they could not be made.
 static GPU: Mutex<ContextCache<glow::Context, Option<Gpu>>> = Mutex::new(ContextCache::new());
 
-unsafe fn program(gl: &glow::Context, header: &str, fs: &str) -> Option<glow::Program> {
+/// `fs` over [`QUAD_VS`], or what the driver says is wrong with it.
+pub(super) unsafe fn program(
+    gl: &glow::Context,
+    header: &str,
+    fs: &str,
+) -> Result<glow::Program, String> {
     unsafe {
-        let program = gl.create_program().ok()?;
+        let program = gl.create_program()?;
         let mut shaders = Vec::new();
         for (kind, src) in [(glow::VERTEX_SHADER, QUAD_VS), (glow::FRAGMENT_SHADER, fs)] {
-            let shader = gl.create_shader(kind).ok()?;
+            let shader = gl.create_shader(kind)?;
             gl.shader_source(shader, &format!("{header}{src}"));
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
-                log::warn!("backdrop shader: {}", gl.get_shader_info_log(shader));
+                let error = gl.get_shader_info_log(shader);
                 gl.delete_shader(shader);
-                return None;
+                for made in shaders {
+                    gl.delete_shader(made);
+                }
+                gl.delete_program(program);
+                return Err(error);
             }
             gl.attach_shader(program, shader);
             shaders.push(shader);
@@ -346,11 +355,11 @@ unsafe fn program(gl: &glow::Context, header: &str, fs: &str) -> Option<glow::Pr
             gl.delete_shader(shader);
         }
         if !gl.get_program_link_status(program) {
-            log::warn!("backdrop program: {}", gl.get_program_info_log(program));
+            let error = gl.get_program_info_log(program);
             gl.delete_program(program);
-            return None;
+            return Err(error);
         }
-        Some(program)
+        Ok(program)
     }
 }
 
@@ -358,8 +367,13 @@ impl Gpu {
     unsafe fn new(gl: &glow::Context) -> Option<Self> {
         let header = shader_header(gl)?;
         unsafe {
-            let p = program(gl, header, PASS_FS)?;
-            let c = program(gl, header, COMPOSITE_FS)?;
+            let made = |fs| {
+                program(gl, header, fs)
+                    .map_err(|error| log::warn!("backdrop shader: {error}"))
+                    .ok()
+            };
+            let p = made(PASS_FS)?;
+            let c = made(COMPOSITE_FS)?;
             let u = |prog, name: &str| gl.get_uniform_location(prog, name);
             let pass = Pass {
                 program: p,

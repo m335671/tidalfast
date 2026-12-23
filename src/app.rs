@@ -656,6 +656,8 @@ pub struct App {
     /// request for fullscreen is emulated in the window as it is.
     pub(crate) window_held: bool,
     pub lyrics_backdrop: crate::images::LyricsBackdrop,
+    /// The native mods found in the mods folder, on or off.
+    pub mods: Vec<crate::mods::Found>,
     pub softened_covers: crate::images::SoftenedCovers,
     /// The track the lyrics below are for.
     pub lyrics_uri: Option<String>,
@@ -1133,6 +1135,7 @@ impl App {
 
         let palette = Palette::dark();
         let mut app = Self {
+            mods: crate::mods::scan(&dirs.mods_dir()),
             dirs,
             settings,
             applied_proxy,
@@ -12961,6 +12964,15 @@ impl App {
                 ctx.set_theme(self.theme_preference());
                 self.apply_offline_mode();
                 self.apply_autostart();
+            }
+            Action::ReloadMods => self.mods = crate::mods::scan(&self.dirs.mods_dir()),
+            Action::OpenModsFolder => {
+                let dir = self.dirs.mods_dir();
+                if let Err(error) =
+                    std::fs::create_dir_all(&dir).and_then(|()| crate::opener::open(&dir))
+                {
+                    self.toast_error(error.to_string());
+                }
             }
             Action::SetOfflineMode(on) => {
                 self.settings.offline_mode = on;

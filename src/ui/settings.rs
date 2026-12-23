@@ -163,7 +163,7 @@ fn parse_crossfade(text: &str, off: &str) -> Option<f64> {
     text.trim_end_matches('s').trim().parse().ok()
 }
 
-fn setting_slider<N: egui::emath::Numeric>(
+pub(super) fn setting_slider<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     palette: &Palette,
     number: &mut N,
@@ -254,6 +254,7 @@ pub(crate) enum SettingsTab {
     General,
     Playback,
     Downloads,
+    Mods,
     Account,
     About,
 }
@@ -266,6 +267,7 @@ impl SettingsTab {
             Self::General => "general",
             Self::Playback => "playback",
             Self::Downloads => "downloads",
+            Self::Mods => "mods",
             Self::Account => "account",
             Self::About => "about",
         }
@@ -281,12 +283,13 @@ pub(crate) fn open_on(ctx: &egui::Context, tab: SettingsTab) {
 }
 
 /// The tab Settings opens on. Demo builds take `TIDALFAST_SETTINGS_TAB`
-/// (`playback`, `downloads`, `account` or `about`) so each tab can be shot.
+/// (`playback`, `downloads`, `mods`, `account` or `about`) so each tab can be shot.
 fn first_tab() -> SettingsTab {
     #[cfg(feature = "demo")]
     match std::env::var("TIDALFAST_SETTINGS_TAB").as_deref() {
         Ok("playback") => return SettingsTab::Playback,
         Ok("downloads") => return SettingsTab::Downloads,
+        Ok("mods") => return SettingsTab::Mods,
         Ok("account") => return SettingsTab::Account,
         Ok("about") => return SettingsTab::About,
         _ => {}
@@ -351,6 +354,7 @@ fn tabs_row(app: &App, ui: &mut egui::Ui) -> (SettingsTab, String) {
             (SettingsTab::General, gettext(locale, "General")),
             (SettingsTab::Playback, gettext(locale, "Playback")),
             (SettingsTab::Downloads, gettext(locale, "Downloads")),
+            (SettingsTab::Mods, gettext(locale, "Mods")),
             (SettingsTab::Account, gettext(locale, "Account")),
             (SettingsTab::About, gettext(locale, "About")),
         ] {
@@ -2121,6 +2125,10 @@ fn page(app: &mut App, ui: &mut egui::Ui) {
                 },
             );
         });
+    }
+
+    if !needle.is_empty() || tab == SettingsTab::Mods {
+        any_visible |= super::mods::sections(app, ui, &needle);
     }
 
     if !needle.is_empty() && !any_visible {

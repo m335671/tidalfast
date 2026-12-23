@@ -20,6 +20,7 @@ Tidalfast follows each platform's conventions. On Linux:
 | Kept albums, playlists, mixes and artists | `~/.local/state/tidalfast/downloads.json` | Yes, their songs stay but no longer follow changes |
 | Songs still waiting to download | `~/.local/state/tidalfast/download-queue.json` | Yes, the next sync queues what is missing again |
 | Luna compatibility data | `~/.local/state/tidalfast/luna/` | Yes, installed Luna plugins and their storage are removed |
+| Native mods | `~/.local/state/tidalfast/mods/` | Yes, the mods you put there are removed |
 | Large plugin downloads waiting to be read (an AI model a plugin fetched; deleted once the plugin reads it or drops it unread, when it stops, and at start) | `~/.local/state/tidalfast/luna/spool/` | Yes |
 | Last session | `~/.local/state/tidalfast/session.json` | Yes |
 | Play history | `~/.local/state/tidalfast/history.json` | Yes |
@@ -208,6 +209,7 @@ MilkDrop) are ignored.
 | `proxy_port` | none | Port of a manual HTTP or SOCKS5 proxy |
 | `proxy_username` | none | Optional proxy login |
 | `plugins.luna_enabled` | `false` | Master switch for the optional TidaLuna plugin runtime |
+| `mods.enabled`, `mods.values` | empty | Native mods turned on, and their settings moved off the defaults |
 
 ## Command line
 

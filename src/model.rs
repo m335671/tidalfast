@@ -1866,6 +1866,9 @@ pub enum Action {
     /// Follow another release channel from the next check on.
     SetUpdateChannel(crate::settings::UpdateChannel),
     SettingsChanged,
+    /// Read the mods folder again.
+    ReloadMods,
+    OpenModsFolder,
     /// Offline mode on or off (the banner's "Go online", the settings switch).
     SetOfflineMode(bool),
     SetTheme(crate::settings::ThemeChoice),

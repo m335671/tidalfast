@@ -30,6 +30,8 @@ mod luna_video;
 mod lyrics;
 pub mod lyrics_follow;
 pub mod menus;
+pub(crate) mod mod_shader;
+mod mods;
 mod motion_events;
 pub(crate) mod now_playing;
 mod now_playing_video;

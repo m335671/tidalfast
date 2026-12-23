@@ -237,12 +237,16 @@ impl<T: Clone + PartialEq> Fade<T> {
 
     /// How far the current one has faded in, 0 to 1.
     fn progress(&self, ctx: &egui::Context, now: f64) -> f32 {
-        let seconds = crate::motion::seconds(ctx, CROSSFADE.seconds);
+        CROSSFADE.ease.at(self.part(ctx, now, CROSSFADE.seconds))
+    }
+
+    /// The part of a fade of `seconds` that is over, 0 to 1.
+    fn part(&self, ctx: &egui::Context, now: f64, seconds: f32) -> f32 {
+        let seconds = crate::motion::seconds(ctx, seconds);
         if self.previous.is_none() || seconds <= 0.0 {
             return 1.0;
         }
-        let t = ((now - self.since) as f32 / seconds).clamp(0.0, 1.0);
-        CROSSFADE.ease.at(t)
+        ((now - self.since) as f32 / seconds).clamp(0.0, 1.0)
     }
 }
 
@@ -266,6 +270,29 @@ struct State {
     due: Option<f64>,
     covers: Fade<Texture>,
     colors: Fade<Color32>,
+    mod_clock: ModClock,
+}
+
+/// The time a mod's backdrop is given: seconds of play, slowing to a stop on
+/// pause and picking up again on play.
+#[derive(Clone, Copy, Debug, Default)]
+struct ModClock {
+    time: f32,
+    /// 0 stopped, 1 at full speed.
+    speed: f32,
+    seen: f64,
+}
+
+impl ModClock {
+    /// Moves to `now`; whether time still runs.
+    fn update(&mut self, now: f64, playing: bool) -> bool {
+        // Capped, so a view that was away goes on from where it stood.
+        let step = (now - std::mem::replace(&mut self.seen, now)).clamp(0.0, 0.1) as f32;
+        let ease = step / COAST_SECONDS as f32;
+        self.speed = (self.speed + if playing { ease } else { -ease }).clamp(0.0, 1.0);
+        self.time += step * self.speed;
+        playing || self.speed > 0.0
+    }
 }
 
 fn state_id() -> egui::Id {
@@ -281,6 +308,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     let pass = ctx.cumulative_pass_nr();
     let mut state = ctx.data_mut(|data| data.get_temp::<State>(state_id()).unwrap_or_default());
     let playing = app.now_playing().is_some_and(|now| now.playing);
+    let mod_backdrop = app.settings.mods.backdrop(&app.mods);
     let reduced = crate::motion::reduced(&ctx);
     if state.pass != Some(pass) {
         let opened = state.pass.is_none_or(|seen| pass > seen + 1);
@@ -288,7 +316,9 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
         state.spin.update(
             now,
             SpinInput {
-                active: !reduced && app.settings.player_background == PlayerBackground::Blur,
+                active: !reduced
+                    && mod_backdrop.is_none()
+                    && app.settings.player_background == PlayerBackground::Blur,
                 playing,
                 scrub: app.seek_preview,
                 opened,
@@ -299,8 +329,41 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
         .now_playing()
         .and_then(|now| now.art_small.or(now.art_url));
     let fading;
-    match app.settings.player_background {
-        PlayerBackground::Blur => {
+    let mut mod_moving = false;
+    let mut shade = true;
+    match (mod_backdrop, app.settings.player_background) {
+        (Some((backdrop, values)), _) => {
+            let texture = app
+                .lyrics_backdrop
+                .texture(&ctx, app.backend.art(), art.as_deref())
+                .cloned()
+                .map(Texture);
+            state.covers.show(texture, now);
+            let seconds = backdrop.transition.unwrap_or(CROSSFADE.seconds);
+            let mix = state.covers.part(&ctx, now, seconds);
+            fading = mix < 1.0;
+            if !fading {
+                state.covers.previous = None;
+            }
+            // Without its cover yet, the view is the app's own.
+            shade = backdrop.shade || state.covers.current.is_none();
+            mod_moving = state.mod_clock.update(now, playing && !reduced);
+            if let Some(Texture(cover)) = &state.covers.current {
+                let previous = state.covers.previous.as_ref().map_or(cover, |p| &p.0);
+                painter.add(super::mod_shader::shape(
+                    rect,
+                    backdrop,
+                    super::mod_shader::Frame {
+                        cover: cover.id(),
+                        previous: previous.id(),
+                        mix,
+                        time: state.mod_clock.time,
+                        values,
+                    },
+                ));
+            }
+        }
+        (None, PlayerBackground::Blur) => {
             let texture = app
                 .lyrics_backdrop
                 .texture(&ctx, app.backend.art(), art.as_deref())
@@ -334,7 +397,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
                 ));
             }
         }
-        PlayerBackground::Color => {
+        (None, PlayerBackground::Color) => {
             let color = app.tint_for(art.as_deref()).map(vivid);
             state.colors.show(color, now);
             let shown = state.colors.progress(&ctx, now);
@@ -350,12 +413,15 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
             }
         }
     }
-    painter.add(scrim(rect));
+    if shade {
+        painter.add(scrim(rect));
+    }
     let minimised = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
     // Turning is by the clock, not by the pass, so an animated cover's own
     // frames (24 a second) show it as well as a timer of ours would, and
     // the two timers need not each wake the window.
-    let turning = state.spin.moving(now) && !crate::video_cover::drives_passes_now(&ctx);
+    let turning =
+        (state.spin.moving(now) || mod_moving) && !crate::video_cover::drives_passes_now(&ctx);
     if !minimised && !crate::theme::unseen(&ctx) && (fading || turning) {
         let due = next_frame(now, state.due);
         state.due = Some(due);
@@ -802,6 +868,26 @@ mod tests {
         assert!(spin.moving(2.4), "coasts after release");
         frame(&mut spin, 4.0, false);
         assert!((spin.angle(4.0) - (base + 90.0 + COAST_DEGREES).rem_euclid(360.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_mods_time_runs_with_the_music_and_slows_to_a_stop() {
+        let mut clock = ModClock::default();
+        for frame in 0..60 {
+            assert!(clock.update(f64::from(frame) / 30.0, true));
+        }
+        assert_eq!(clock.speed, 1.0);
+        let paused = clock.time;
+        assert!(clock.update(2.0, false), "still slowing");
+        for frame in 61..120 {
+            clock.update(f64::from(frame) / 30.0, false);
+        }
+        assert!(clock.time > paused);
+        let stopped = clock.time;
+        assert!(!clock.update(4.0, false));
+        assert_eq!(clock.time, stopped);
+        clock.update(1000.0, true);
+        assert!(clock.time - stopped <= 0.1, "time away does not count");
     }
 
     #[test]

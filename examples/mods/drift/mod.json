@@ -1,0 +1,13 @@
+{
+  "api": 1,
+  "name": "Drift",
+  "version": "1.0.0",
+  "author": "Tidalfast",
+  "license": "MIT",
+  "description": "The cover's colours drift like ink in water. An example to start from.",
+  "settings": [
+    { "key": "strength", "label": "Strength", "min": 0, "max": 1, "default": 0.5 },
+    { "key": "speed", "label": "Speed", "min": 0, "max": 3, "default": 1 }
+  ],
+  "backdrop": { "shader": "backdrop.frag", "transition": 2 }
+}

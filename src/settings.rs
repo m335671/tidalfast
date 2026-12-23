@@ -571,6 +571,8 @@ pub struct Settings {
     pub anonymous_install_id: bool,
     /// Settings → Plugins: native plugin switches and Luna compatibility.
     pub plugins: crate::plugins::PluginSettings,
+    /// Settings → Mods: the native mods turned on and their settings.
+    pub mods: crate::mods::ModSettings,
 }
 
 impl std::fmt::Debug for Settings {
@@ -686,6 +688,7 @@ impl Default for Settings {
             proxy_password_legacy: false,
             anonymous_install_id: true,
             plugins: crate::plugins::PluginSettings::default(),
+            mods: crate::mods::ModSettings::default(),
         }
     }
 }

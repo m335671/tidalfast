@@ -1,0 +1,355 @@
+//! Native mods: folders the user puts in the mods folder, each a `mod.json`
+//! and the shaders it names (`docs/_reference/native-mods.md`).
+//!
+//! A mod is data. Its shaders draw where the app asks them to, from what the
+//! app hands them, so a mod reaches no file, network or sign-in. A mod is off
+//! until the user turns it on.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+/// The `api` a manifest names: what this app offers mods.
+const API: u32 = 1;
+/// The largest `mod.json` or shader read.
+const MAX_FILE: u64 = 256 * 1024;
+const MAX_SETTINGS: usize = 64;
+/// The longest a cover may take to change, in seconds.
+const MAX_TRANSITION: f32 = 10.0;
+
+/// What Settings saves of mods, by the mods' folder names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModSettings {
+    pub enabled: BTreeSet<String>,
+    /// The values moved off their defaults.
+    pub values: BTreeMap<String, BTreeMap<String, f32>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Manifest {
+    api: u32,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub license: String,
+    /// Who else the mod owes, shown with its author.
+    #[serde(default)]
+    pub credits: String,
+    #[serde(default)]
+    pub homepage: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub settings: Vec<ModSetting>,
+    backdrop: Option<BackdropEntry>,
+}
+
+/// A slider, handed to the mod's shaders as `u_<key>`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ModSetting {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct BackdropEntry {
+    shader: String,
+    /// Seconds from one song's cover to the next.
+    transition: Option<f32>,
+    /// Lay the app's shading for the text over it. A mod that darkens its
+    /// own backdrop turns this off.
+    #[serde(default = "yes")]
+    shade: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A shader as read; compiled when first drawn.
+#[derive(Debug)]
+pub struct Shader {
+    /// Tells one reading of a shader from the next.
+    pub serial: u64,
+    pub source: String,
+    /// Why the GPU driver refused it.
+    pub error: OnceLock<String>,
+}
+
+#[derive(Debug)]
+pub struct Backdrop {
+    pub shader: Shader,
+    pub transition: Option<f32>,
+    pub shade: bool,
+    /// Every `u_` name of the mod's settings, in the manifest's order.
+    pub uniforms: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct Mod {
+    pub manifest: Manifest,
+    pub backdrop: Option<Arc<Backdrop>>,
+}
+
+/// A folder in the mods folder, and the mod in it or why it has none.
+#[derive(Debug)]
+pub struct Found {
+    pub id: String,
+    pub found: Result<Mod, String>,
+}
+
+/// The mods in `dir`, by folder name. A missing folder holds none.
+pub fn scan(dir: &Path) -> Vec<Found> {
+    let mut mods: Vec<Found> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| Found {
+            id: entry.file_name().to_string_lossy().into_owned(),
+            found: load(&entry.path()),
+        })
+        .collect();
+    mods.sort_by(|a, b| a.id.cmp(&b.id));
+    mods
+}
+
+fn load(dir: &Path) -> Result<Mod, String> {
+    let manifest: Manifest =
+        serde_json::from_str(&read(dir, "mod.json")?).map_err(|e| format!("mod.json: {e}"))?;
+    check(&manifest)?;
+    let backdrop = match &manifest.backdrop {
+        Some(entry) => {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            Some(Arc::new(Backdrop {
+                shader: Shader {
+                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                    source: read(dir, &entry.shader)?,
+                    error: OnceLock::new(),
+                },
+                transition: entry.transition,
+                shade: entry.shade,
+                uniforms: manifest
+                    .settings
+                    .iter()
+                    .map(|setting| format!("u_{}", setting.key))
+                    .collect(),
+            }))
+        }
+        None => None,
+    };
+    Ok(Mod { manifest, backdrop })
+}
+
+/// Reads `name` from the mod's own folder.
+fn read(dir: &Path, name: &str) -> Result<String, String> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
+        return Err(format!("{name}: must be a file in the mod's folder"));
+    }
+    let path = dir.join(name);
+    let fail = |e: std::io::Error| format!("{name}: {e}");
+    let kind = std::fs::symlink_metadata(&path).map_err(fail)?;
+    if !kind.is_file() {
+        return Err(format!("{name}: must be a file in the mod's folder"));
+    }
+    if kind.len() > MAX_FILE {
+        return Err(format!("{name}: larger than {} KB", MAX_FILE / 1024));
+    }
+    std::fs::read_to_string(&path).map_err(fail)
+}
+
+fn check(manifest: &Manifest) -> Result<(), String> {
+    if manifest.api != API {
+        return Err(format!(
+            "made for mod API {}, this Tidalfast has {API}",
+            manifest.api
+        ));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err("mod.json: name is empty".into());
+    }
+    if manifest.settings.len() > MAX_SETTINGS {
+        return Err(format!("mod.json: more than {MAX_SETTINGS} settings"));
+    }
+    let mut keys = BTreeSet::new();
+    for setting in &manifest.settings {
+        let key = &setting.key;
+        // A key goes into the shader as a name.
+        let named = key.starts_with(|c: char| c.is_ascii_lowercase())
+            && key.len() <= 32
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && !key.contains("__");
+        if !named || crate::ui::mod_shader::RESERVED.contains(&key.as_str()) || !keys.insert(key) {
+            return Err(format!("mod.json: setting key {key:?} cannot be used"));
+        }
+        if !(setting.min.is_finite()
+            && setting.max.is_finite()
+            && setting.min < setting.max
+            && (setting.min..=setting.max).contains(&setting.default))
+        {
+            return Err(format!("mod.json: setting {key:?} has no valid range"));
+        }
+    }
+    if let Some(seconds) = manifest.backdrop.as_ref().and_then(|b| b.transition)
+        && !(0.0..=MAX_TRANSITION).contains(&seconds)
+    {
+        return Err(format!(
+            "mod.json: transition must be 0 to {MAX_TRANSITION} seconds"
+        ));
+    }
+    Ok(())
+}
+
+impl ModSettings {
+    /// The value of `setting` in mod `id`, within its range.
+    pub fn value(&self, id: &str, setting: &ModSetting) -> f32 {
+        self.values
+            .get(id)
+            .and_then(|values| values.get(&setting.key))
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or(setting.default)
+            .clamp(setting.min, setting.max)
+    }
+
+    /// Turns mod `id` on or off. One mod draws the backdrop, so turning one
+    /// on that does turns off any other that does.
+    pub fn set_enabled(&mut self, mods: &[Found], id: &str, on: bool) {
+        if !on {
+            self.enabled.remove(id);
+            return;
+        }
+        let draws = |entry: &Found| entry.found.as_ref().is_ok_and(|m| m.backdrop.is_some());
+        if mods.iter().any(|entry| entry.id == id && draws(entry)) {
+            for other in mods.iter().filter(|entry| draws(entry)) {
+                self.enabled.remove(&other.id);
+            }
+        }
+        self.enabled.insert(id.to_owned());
+    }
+
+    /// The backdrop the turned-on mod draws and its settings' values, or
+    /// `None` where the app draws its own: no such mod, or a broken shader.
+    pub fn backdrop(&self, mods: &[Found]) -> Option<(Arc<Backdrop>, Vec<f32>)> {
+        mods.iter()
+            .filter(|entry| self.enabled.contains(&entry.id))
+            .find_map(|entry| {
+                let found = entry.found.as_ref().ok()?;
+                let backdrop = found.backdrop.as_ref()?;
+                backdrop.shader.error.get().is_none().then(|| {
+                    let values = found
+                        .manifest
+                        .settings
+                        .iter()
+                        .map(|setting| self.value(&entry.id, setting))
+                        .collect();
+                    (Arc::clone(backdrop), values)
+                })
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, id: &str, manifest: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.json"), manifest).unwrap();
+        std::fs::write(dir.join("a.frag"), "void main() {}").unwrap();
+    }
+
+    const GOOD: &str = r#"{"api": 1, "name": "Good", "backdrop": {"shader": "a.frag"},
+        "settings": [{"key": "warp", "label": "Warp", "min": 0, "max": 2, "default": 1}]}"#;
+
+    #[test]
+    fn a_folder_with_a_manifest_is_a_mod_and_a_broken_one_says_why() {
+        let root = crate::paths::unique_test_dir("mods-scan");
+        assert!(scan(&root.join("missing")).is_empty());
+        write(&root, "good", GOOD);
+        let setting = |key: &str, range: &str| {
+            format!(
+                r#"{{"api": 1, "name": "x", "settings": [{{"key": "{key}", "label": "l", {range}}}]}}"#
+            )
+        };
+        let fine = r#""min": 0, "max": 1, "default": 0"#;
+        for (id, manifest, why) in [
+            ("api", r#"{"api": 9, "name": "x"}"#.to_owned(), "mod API 9"),
+            ("json", "{".to_owned(), "mod.json"),
+            (
+                "outside",
+                r#"{"api": 1, "name": "x", "backdrop": {"shader": "../good/a.frag"}}"#.to_owned(),
+                "in the mod's folder",
+            ),
+            ("inject", setting("a;}", fine), "cannot be used"),
+            ("reserved", setting("time", fine), "cannot be used"),
+            (
+                "range",
+                setting("a", r#""min": 1, "max": 0, "default": 0"#),
+                "no valid range",
+            ),
+        ] {
+            write(&root, id, &manifest);
+            let mods = scan(&root);
+            let entry = mods.iter().find(|entry| entry.id == id).unwrap();
+            let error = entry.found.as_ref().unwrap_err();
+            assert!(error.contains(why), "{id}: {error}");
+        }
+        assert!(
+            scan(&root)
+                .iter()
+                .any(|m| m.id == "good" && m.found.is_ok())
+        );
+    }
+
+    #[test]
+    fn the_example_mods_load() {
+        let mods = scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mods"));
+        assert!(!mods.is_empty());
+        for entry in mods {
+            entry.found.unwrap();
+        }
+    }
+
+    #[test]
+    fn one_mod_draws_the_backdrop_with_its_values_in_range() {
+        let root = crate::paths::unique_test_dir("mods-backdrop");
+        write(&root, "a", GOOD);
+        write(&root, "b", GOOD);
+        write(&root, "plain", r#"{"api": 1, "name": "Plain"}"#);
+        let mods = scan(&root);
+        let mut settings = ModSettings::default();
+        assert!(settings.backdrop(&mods).is_none(), "off until turned on");
+        for id in ["plain", "a", "b"] {
+            settings.set_enabled(&mods, id, true);
+        }
+        assert_eq!(
+            settings.enabled.iter().collect::<Vec<_>>(),
+            ["b", "plain"],
+            "b took the backdrop from a"
+        );
+        assert_eq!(settings.backdrop(&mods).unwrap().1, [1.0]);
+        for (saved, used) in [(9.0, 2.0), (f32::NAN, 1.0)] {
+            settings.values = [("b".into(), [("warp".into(), saved)].into())].into();
+            assert_eq!(settings.backdrop(&mods).unwrap().1, [used]);
+        }
+        let broken = settings.backdrop(&mods).unwrap().0;
+        broken.shader.error.set("no".into()).unwrap();
+        assert!(settings.backdrop(&mods).is_none(), "the app draws its own");
+    }
+}

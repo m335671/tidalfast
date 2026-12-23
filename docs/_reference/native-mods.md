@@ -1,0 +1,51 @@
+---
+title: Native Mods
+description: What a native mod is, where it goes, and what its manifest and shaders can do.
+nav_order: 14
+---
+
+A native mod changes how a part of Tidalfast is drawn. It is a folder holding
+a `mod.json` and the shaders it names, drawn by the graphics card. A mod holds
+no program: it cannot read files, use the network or reach your sign-in. It is
+not a [TidaLuna plugin](luna-plugins.md), and neither needs the other.
+
+Open **Settings > Mods**, choose **Open folder**, put the mod's folder there,
+then choose **Reload**. Mods are off until you turn them on. A shader runs on
+your graphics card, and a badly written one can slow or freeze the display, so
+use mods you trust.
+
+`examples/mods/drift` in the repository is a small mod to start from.
+
+## mod.json
+
+| Field | |
+| --- | --- |
+| `api` | `1` |
+| `name` | Shown in Settings |
+| `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
+| `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
+| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 10, 0.65 when left out); `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out) |
+
+A `key` is up to 32 lowercase letters, digits and single underscores, starts
+with a letter, and is not one of the names below. A file is at most 256 KB.
+
+## Backdrop
+
+The backdrop replaces the background of the now-playing view. One mod draws it
+at a time. Tidalfast's own shading for the text stays on top unless `shade` is
+`false`: then the mod keeps the backdrop dark enough for white text.
+
+The shader is a GLSL fragment shader without `#version`, written for both GLSL
+3.30 and ES 3.00. It has a `main` that sets `o_color`. These are declared for it:
+
+| Name | |
+| --- | --- |
+| `u_cover`, `u_previous` | The playing song's cover and the one before, already blurred |
+| `u_mix` | 0 to 1 over a change of cover, at a steady pace |
+| `u_time` | Seconds of play. Slows to a stop on pause, and stands still with reduced motion |
+| `u_size` | The view's size in pixels |
+| `u_<key>` | Each setting |
+| `mod_uv()` | This pixel in the view, `0,0` at the top left and `1,1` at the bottom right |
+
+A shader that does not compile is left out, the usual background is drawn, and
+Settings shows the driver's message.

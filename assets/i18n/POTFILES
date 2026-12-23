@@ -53,3 +53,4 @@ src/ui/purchases.rs
 src/app/save_later.rs
 src/ui/uploads.rs
 src/app/uploads.rs
+src/ui/mods.rs

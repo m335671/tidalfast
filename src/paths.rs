@@ -203,6 +203,11 @@ impl AppDirs {
         self.state.join("luna")
     }
 
+    /// Native mods, one folder each. See [`crate::mods`].
+    pub fn mods_dir(&self) -> PathBuf {
+        self.state.join("mods")
+    }
+
     pub fn art_cache_dir(&self) -> PathBuf {
         self.cache.join("art")
     }
