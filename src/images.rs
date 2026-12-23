@@ -1032,6 +1032,18 @@ pub struct LyricsBackdrop {
 /// How long a backdrop whose artwork failed to download waits to ask again.
 const BACKDROP_RETRY: Duration = Duration::from_secs(3);
 
+/// What a cover's address is at any size: TIDAL's end in `/80x80.jpg`,
+/// `/1280x1280.jpg` and so on.
+pub fn art_key(url: &str) -> std::borrow::Cow<'_, str> {
+    let sized = url.rsplit_once('/').and_then(|(cover, file)| {
+        let (size, kind) = file.split_once('.')?;
+        let (width, height) = size.split_once('x')?;
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (number(width) && number(height)).then(|| format!("{cover}/#.{kind}"))
+    });
+    sized.map_or(url.into(), Into::into)
+}
+
 impl LyricsBackdrop {
     /// Whether a blurred backdrop texture is held.
     pub fn has_texture(&self) -> bool {
@@ -1052,7 +1064,8 @@ impl LyricsBackdrop {
         loader: &ArtLoader,
         uri: Option<&str>,
     ) -> Option<&egui::TextureHandle> {
-        if self.uri.as_deref() != uri {
+        // Another size of the same cover would blur to the same picture.
+        if self.uri.as_deref().map(art_key) != uri.map(art_key) {
             *self = Self {
                 uri: uri.map(str::to_owned),
                 texture: self.texture.take().filter(|_| uri.is_some()),
@@ -1693,6 +1706,19 @@ impl ImageLoader for CoverScaler {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_cover_has_one_key_at_every_size() {
+        let at = |size: &str| format!("https://resources.tidal.com/images/ab/cd/{size}.jpg");
+        assert_eq!(art_key(&at("80x80")), art_key(&at("1280x1280")));
+        assert_ne!(
+            art_key(&at("80x80")),
+            art_key(&at("80x80").replace("cd", "ce"))
+        );
+        for other in ["https://example.com/cover.jpg", "art/x.png", "cover", ""] {
+            assert_eq!(art_key(other), other);
+        }
+    }
 
     async fn serve_artwork(status: &str, bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
