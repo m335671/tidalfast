@@ -282,7 +282,7 @@ pub fn transition(style: &Style, property: &str) -> Option<Transition> {
 
 /// The entries of one of the runtime's lists: commas outside parentheses
 /// (`cubic-bezier(.4,0,.2,1)` is one word).
-fn split_list(list: &str) -> Vec<&str> {
+pub(crate) fn split_list(list: &str) -> Vec<&str> {
     super::plugin_slots::css::split_top(list, ',')
 }
 

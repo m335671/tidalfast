@@ -63,6 +63,8 @@ pub struct Manifest {
     /// Looks for the app's parts.
     #[serde(default)]
     styles: Vec<style::Rule>,
+    #[serde(default)]
+    buttons: Vec<style::Button>,
     /// CSS variables, TIDAL's design tokens among them.
     #[serde(default)]
     vars: BTreeMap<String, String>,
@@ -367,8 +369,8 @@ fn check(manifest: &Manifest) -> Result<(), String> {
         return Err(format!("mod.json: more than {MAX_SETTINGS} settings"));
     }
     let mut keys = BTreeSet::new();
-    for setting in &manifest.settings {
-        let key = &setting.key;
+    let settings = manifest.settings.iter().map(|setting| &setting.key);
+    for key in settings.chain(manifest.buttons.iter().map(|button| &button.key)) {
         // A key goes into the shader as a name.
         let named = key.starts_with(|c: char| c.is_ascii_lowercase())
             && key.len() <= 32
@@ -377,8 +379,11 @@ fn check(manifest: &Manifest) -> Result<(), String> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             && !key.contains("__");
         if !named || crate::ui::mod_shader::RESERVED.contains(&key.as_str()) || !keys.insert(key) {
-            return Err(format!("mod.json: setting key {key:?} cannot be used"));
+            return Err(format!("mod.json: key {key:?} cannot be used"));
         }
+    }
+    for setting in &manifest.settings {
+        let key = &setting.key;
         if !(setting.min.is_finite()
             && setting.max.is_finite()
             && setting.min < setting.max

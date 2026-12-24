@@ -660,7 +660,7 @@ pub struct App {
     pub mods: Vec<crate::mods::Found>,
     pub mod_install: crate::model::ModInstall,
     /// The look the mods turned on give the app's parts.
-    mod_styles: crate::mods::style::Styles,
+    pub mod_styles: crate::mods::style::Styles,
     /// Settings, Mods: show the parts' names under the pointer.
     pub mod_part_names: bool,
     pub softened_covers: crate::images::SoftenedCovers,
@@ -1930,7 +1930,9 @@ impl App {
             states.push("@light");
         }
         self.mod_styles
-            .overlay(&self.mods, &self.settings.mods, states)
+            .overlay(&self.mods, &self.settings.mods, states, |part| {
+                crate::ui::plugin_dom::part_hovered(ctx, part)
+            })
             // Naming the parts needs them described.
             .or_else(|| self.mod_part_names.then(crate::mods::style::nothing))
     }

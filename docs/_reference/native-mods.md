@@ -36,6 +36,7 @@ styles alone, and `examples/mods/drift`, with a shader. Point `$schema` at
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
 | `settings` | Optional, up to 64, see below |
 | `styles` | Optional: looks for the app's parts, see below |
+| `buttons` | Optional: buttons that turn styles on and off, see below |
 | `vars` | Optional: CSS variables, such as TIDAL's design tokens: `{ "--wave-color-solid-accent-fill": "#ff8800" }` |
 | `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out) |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
@@ -88,12 +89,32 @@ Some to start with: `sidebar`, `main`, `main-header`, `footer-player`, `cover`,
 
 The states are `@playing`, `@now-playing` (the view is open), `@light` (the light
 look), and the quality this computer plays: `@quality-low`, `@quality-high`,
-`@quality-lossless`, `@quality-max`.
+`@quality-lossless`, `@quality-max`. `@hover:` and a part's name, such as
+`@hover:footer-player`, is the pointer being over that part. A `transition` is
+written as in CSS: `opacity 0.4s ease-in-out`.
 
 Later styles win over earlier ones, and a TidaLuna theme wins over a mod. Several
 mods can style the app at once. A property Tidalfast does not know is refused with its name; one it
-knows may still do nothing on a part that has no use for it. Rules for the
-pointer (`:hover`) and pictures (`url()`) are not supported.
+knows may still do nothing on a part that has no use for it. Pictures
+(`url()`) and `animation` are not supported.
+
+## Buttons
+
+`buttons` adds buttons to the now-playing view, to the left of its close button.
+A button does nothing but turn itself on and off, and it is off when Tidalfast
+starts. A `when` names its `key` as it does a switch:
+
+```json
+"buttons": [{ "key": "calm", "label": "Hide the bar", "icon": "eye-off", "on_label": "Show the bar", "on_icon": "eye" }],
+"styles": [{ "part": "footer-player", "when": ["calm", "!@hover:footer-player"], "style": { "opacity": "0" } }]
+```
+
+| Field | |
+| --- | --- |
+| `key` | Its name, as for a setting, and not one of theirs |
+| `label`, `icon` | Its tooltip, and the name of one of Tidalfast's icons, such as `eye`, `eye-off`, `sparkles` or `expand` |
+| `on_label`, `on_icon` | Optional, the same while it is on |
+| `when` | Optional, when to show it |
 
 ## Backdrop
 

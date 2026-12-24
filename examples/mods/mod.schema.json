@@ -380,7 +380,7 @@
             ]
           },
           "when": {
-            "description": "Settings and states that must all hold: key, !key, key=2, @playing, @now-playing, @light, @quality-low, @quality-high, @quality-lossless, @quality-max",
+            "description": "Settings and states that must all hold: key, !key, key=2, @playing, @now-playing, @light, @quality-low, @quality-high, @quality-lossless, @quality-max, @hover:part, a button's key",
             "anyOf": [
               {
                 "type": "string"
@@ -500,6 +500,50 @@
         },
         "cascade": {
           "type": "boolean"
+        }
+      }
+    },
+    "buttons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "label",
+          "icon"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "label": {
+            "type": "string"
+          },
+          "icon": {
+            "type": "string"
+          },
+          "on_label": {
+            "type": "string"
+          },
+          "on_icon": {
+            "type": "string"
+          },
+          "when": {
+            "description": "Settings and states that must all hold: key, !key, key=2, @playing, @now-playing, @light, @quality-low, @quality-high, @quality-lossless, @quality-max, @hover:part, a button's key",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
         }
       }
     }

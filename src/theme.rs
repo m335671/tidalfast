@@ -801,6 +801,8 @@ fastframe_icons::icons! {
         Download => "arrow-down-to-line",
         Ellipsis => lucide "ellipsis",
         Expand => "expand",
+        Eye => lucide "eye",
+        EyeOff => lucide "eye-off",
         ExternalLink => lucide "external-link",
         Folder => "sidebar-folder",
         FolderPlus => "folder-plus",

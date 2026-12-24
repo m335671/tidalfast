@@ -580,6 +580,18 @@ fn header(
     if close.clicked() {
         app.actions.push(Action::CloseNowPlaying);
     }
+    // The mods' buttons, to the left of the close button.
+    let mut pressed = None;
+    for button in app.mod_styles.buttons().iter().rev() {
+        let ink = Color32::WHITE;
+        if theme::icon_button(&mut ui, button.icon, 14.0, GREY, ink, &button.label).clicked() {
+            pressed = Some(button.id.clone());
+        }
+    }
+    if let Some(button) = pressed {
+        app.mod_styles.press(&button);
+        ui.ctx().request_repaint();
+    }
     // Luna: `[data-test=new-now-playing-close]`; plugins put their buttons
     // beside it (radiant-lyrics inserts before it, so to its left).
     if super::plugin_dom::on() {

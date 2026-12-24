@@ -120,8 +120,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .then(|| plugin_dom::queue_column_fill(page))
         .flatten()
         .map(|behind| plugin_dom::tidal_bar_glass(Color32::TRANSPARENT, behind));
+    // A native mod's `opacity` takes the whole bar along, its glass too.
+    let faded = plugin_dom::mod_opacity(keys::FOOTER);
     let mut frame = Frame::new()
-        .fill(fill)
+        .fill(fill.gamma_multiply(faded.unwrap_or(1.0)))
         .inner_margin(Margin::symmetric(18, 0));
     // Inset, lifted, rounded; its shadow is laid under it apart, outside
     // the card only, as a browser draws a `box-shadow` (egui's frame shadow
@@ -154,6 +156,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 || plugin_dom::corners(keys::FOOTER).unwrap_or(egui::CornerRadius::ZERO),
                 |f| f.radius,
             );
+            if let Some(opacity) = faded {
+                ui.multiply_opacity(opacity);
+            }
             if let Some((backdrop, own)) = &backdrop {
                 super::backdrop::paint(ui.painter(), behind, backdrop_corners, backdrop);
                 ui.painter().rect_filled(behind, backdrop_corners, *own);
@@ -208,7 +213,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     plugin_slots::positioned_in(ui, keys::FOOTER);
                 }
                 plugin_dom::host_clicks(ui, keys::FOOTER, &bar);
-                if let Some(opacity) = plugin_dom::opacity(keys::FOOTER) {
+                if faded.is_none()
+                    && let Some(opacity) = plugin_dom::opacity(keys::FOOTER)
+                {
                     ui.multiply_opacity(opacity);
                 }
             }

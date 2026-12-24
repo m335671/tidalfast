@@ -689,9 +689,12 @@ pub fn begin_frame(
 ) {
     css::set_device_scale(ctx.pixels_per_point());
     let source = (luna.is_some(), mods.map_or(0, |mods| mods.version));
-    let changed = with(|s| s.source != source);
-    if on() && changed {
-        // Luna or the mods' styles came, went or changed: drop everything,
+    let was = with(|s| s.source);
+    let changed = was != source;
+    // A native mod's styles alone change as an overlay does, below.
+    let same_kind = !was.0 && !source.0 && (was.1 == 0) == (source.1 == 0);
+    if on() && changed && !same_kind {
+        // Luna or the mods' styles came or went: drop everything,
         // put the user's fonts back.
         let had_fonts = with(|s| {
             let had = s.fonts_key.is_some_and(|k| k != 0);
@@ -816,6 +819,19 @@ pub fn begin_frame(
     fonts_tick(ctx);
     forward_keys(ctx);
     forward_drop(ctx);
+}
+
+/// Whether the pointer is over part `key` where it was last drawn; `None`
+/// before the page is described.
+pub fn part_hovered(ctx: &egui::Context, key: &str) -> Option<bool> {
+    let at = ctx.input(|i| i.pointer.hover_pos());
+    with(|s| {
+        let tree = s.sent.as_ref()?;
+        let rect = tree.nodes.iter().find(|node| node.key == key)?.rect;
+        Some(at.zip(rect).is_some_and(|(at, [x, y, w, h])| {
+            Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)).contains(at)
+        }))
+    })
 }
 
 /// Shows the names of the parts under the pointer, for those who write mods:
@@ -8410,7 +8426,16 @@ pub fn anchored<R>(
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
     match shown(key) {
-        Shown::Drawn => Some(add(ui)),
+        Shown::Drawn => Some(match mod_opacity(key) {
+            Some(opacity) => {
+                let was = ui.opacity();
+                ui.multiply_opacity(opacity);
+                let out = add(ui);
+                ui.set_opacity(was);
+                out
+            }
+            None => add(ui),
+        }),
         Shown::Gone => None,
         Shown::Invisible => Some(
             ui.scope(|ui| {
@@ -8988,6 +9013,14 @@ pub fn opacity(key: &str) -> Option<f32> {
         ))
     })?;
     host_moved(key, "opacity", value, spec, |m| &mut m.numbers)
+}
+
+/// [`opacity`] when a native mod sets it, for the whole part.
+pub fn mod_opacity(key: &str) -> Option<f32> {
+    if !on() || over_tidal() {
+        return None;
+    }
+    opacity(key)
 }
 
 /// A plugin's `mask-image` for an anchor, its variables resolved
