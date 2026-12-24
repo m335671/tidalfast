@@ -1,0 +1,507 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Tidalfast native mod",
+  "type": "object",
+  "required": [
+    "api",
+    "name"
+  ],
+  "definitions": {
+    "css": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "display": {
+          "type": "string"
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string"
+        },
+        "background-color": {
+          "type": "string"
+        },
+        "background-image": {
+          "type": "string"
+        },
+        "font-family": {
+          "type": "string"
+        },
+        "font-size": {
+          "type": "string"
+        },
+        "font-weight": {
+          "type": "string"
+        },
+        "font-style": {
+          "type": "string"
+        },
+        "text-decoration": {
+          "type": "string"
+        },
+        "padding": {
+          "type": "string"
+        },
+        "margin": {
+          "type": "string"
+        },
+        "margin-top": {
+          "type": "string"
+        },
+        "margin-bottom": {
+          "type": "string"
+        },
+        "margin-left": {
+          "type": "string"
+        },
+        "margin-right": {
+          "type": "string"
+        },
+        "column-gap": {
+          "type": "string"
+        },
+        "row-gap": {
+          "type": "string"
+        },
+        "padding-top": {
+          "type": "string"
+        },
+        "padding-left": {
+          "type": "string"
+        },
+        "padding-right": {
+          "type": "string"
+        },
+        "padding-bottom": {
+          "type": "string"
+        },
+        "border": {
+          "type": "string"
+        },
+        "border-radius": {
+          "type": "string"
+        },
+        "opacity": {
+          "type": "string"
+        },
+        "width": {
+          "type": "string"
+        },
+        "height": {
+          "type": "string"
+        },
+        "gap": {
+          "type": "string"
+        },
+        "flex-direction": {
+          "type": "string"
+        },
+        "align-items": {
+          "type": "string"
+        },
+        "align-self": {
+          "type": "string"
+        },
+        "justify-items": {
+          "type": "string"
+        },
+        "justify-content": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "transform": {
+          "type": "string"
+        },
+        "transform-origin": {
+          "type": "string"
+        },
+        "filter": {
+          "type": "string"
+        },
+        "backdrop-filter": {
+          "type": "string"
+        },
+        "mix-blend-mode": {
+          "type": "string"
+        },
+        "border-image": {
+          "type": "string"
+        },
+        "mask-image": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string"
+        },
+        "top": {
+          "type": "string"
+        },
+        "right": {
+          "type": "string"
+        },
+        "bottom": {
+          "type": "string"
+        },
+        "left": {
+          "type": "string"
+        },
+        "z-index": {
+          "type": "string"
+        },
+        "box-shadow": {
+          "type": "string"
+        },
+        "min-width": {
+          "type": "string"
+        },
+        "max-width": {
+          "type": "string"
+        },
+        "box-sizing": {
+          "type": "string"
+        },
+        "min-height": {
+          "type": "string"
+        },
+        "max-height": {
+          "type": "string"
+        },
+        "text-align": {
+          "type": "string"
+        },
+        "line-height": {
+          "type": "string"
+        },
+        "overflow": {
+          "type": "string"
+        },
+        "overflow-y": {
+          "type": "string"
+        },
+        "scrollbar-width": {
+          "type": "string"
+        },
+        "list-style-type": {
+          "type": "string"
+        },
+        "outline": {
+          "type": "string"
+        },
+        "outline-offset": {
+          "type": "string"
+        },
+        "border-color": {
+          "type": "string"
+        },
+        "border-width": {
+          "type": "string"
+        },
+        "letter-spacing": {
+          "type": "string"
+        },
+        "text-transform": {
+          "type": "string"
+        },
+        "fill": {
+          "type": "string"
+        },
+        "stroke": {
+          "type": "string"
+        },
+        "stroke-width": {
+          "type": "string"
+        },
+        "stroke-linecap": {
+          "type": "string"
+        },
+        "stroke-linejoin": {
+          "type": "string"
+        },
+        "white-space": {
+          "type": "string"
+        },
+        "flex": {
+          "type": "string"
+        },
+        "flex-wrap": {
+          "type": "string"
+        },
+        "order": {
+          "type": "string"
+        },
+        "pointer-events": {
+          "type": "string"
+        },
+        "background-position": {
+          "type": "string"
+        },
+        "background-size": {
+          "type": "string"
+        },
+        "background-repeat": {
+          "type": "string"
+        },
+        "background-clip": {
+          "type": "string"
+        },
+        "image-rendering": {
+          "type": "string"
+        },
+        "text-shadow": {
+          "type": "string"
+        },
+        "text-overflow": {
+          "type": "string"
+        },
+        "object-fit": {
+          "type": "string"
+        },
+        "grid-template-columns": {
+          "type": "string"
+        },
+        "grid-template-rows": {
+          "type": "string"
+        },
+        "animation": {
+          "type": "string"
+        },
+        "transition": {
+          "type": "string"
+        },
+        "app-region": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "properties": {
+    "api": {
+      "const": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "author": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "credits": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "homepage": {
+      "type": "string"
+    },
+    "settings": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "label"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "label": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "slider",
+              "switch",
+              "choice"
+            ]
+          },
+          "min": {
+            "type": "number"
+          },
+          "max": {
+            "type": "number"
+          },
+          "default": {
+            "type": [
+              "number",
+              "boolean"
+            ]
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2
+          }
+        }
+      }
+    },
+    "styles": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "part"
+        ],
+        "properties": {
+          "part": {
+            "description": "The app's parts, by name. A * stands for any words",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "when": {
+            "description": "Settings and states that must all hold: key, !key, key=2, @playing, @now-playing, @light, @quality-low, @quality-high, @quality-lossless, @quality-max",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "style": {
+            "$ref": "#/definitions/css"
+          },
+          "before": {
+            "$ref": "#/definitions/css"
+          },
+          "after": {
+            "$ref": "#/definitions/css"
+          }
+        }
+      }
+    },
+    "vars": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "backdrop": {
+      "type": "object",
+      "required": [
+        "shader"
+      ],
+      "properties": {
+        "shader": {
+          "type": "string"
+        },
+        "transition": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "shade": {
+          "type": "boolean"
+        },
+        "everywhere": {
+          "type": "boolean"
+        }
+      }
+    },
+    "cover": {
+      "type": "object",
+      "required": [
+        "shader"
+      ],
+      "properties": {
+        "shader": {
+          "type": "string"
+        },
+        "transition": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        }
+      }
+    },
+    "lyrics": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "glow": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "shift": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "blur": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "unsung_opacity": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "unsung_size": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "A number, or the key of the setting that holds it"
+        },
+        "cascade": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

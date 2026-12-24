@@ -4,6 +4,7 @@
 use crate::app::App;
 use crate::i18n::gettext;
 use crate::model::Action;
+use crate::mods::{ModSetting, SettingKind};
 use crate::theme;
 
 use super::settings::{row_matches, section, setting_slider};
@@ -45,6 +46,15 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
             });
             widgets::setting_row_separator(ui, &palette);
             install_field(app, ui);
+            widgets::setting_row_separator(ui, &palette);
+            let names = gettext(locale, "Show the names of parts");
+            let note = gettext(
+                locale,
+                "For writing mods: names what is under the pointer, as a mod's styles call it.",
+            );
+            widgets::setting_row(ui, &palette, &names, &note, |ui| {
+                widgets::switch(ui, &palette, &names, &mut app.mod_part_names);
+            });
         });
     }
 
@@ -110,8 +120,7 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
             for setting in &manifest.settings {
                 widgets::setting_row(ui, &palette, &setting.label, &setting.description, |ui| {
                     let mut value = settings.value(id, setting);
-                    let range = setting.min..=setting.max;
-                    if setting_slider(ui, &palette, &mut value, range, |s| s, |v| v).changed() {
+                    if setting_control(ui, &palette, id, setting, &mut value) {
                         settings
                             .values
                             .entry(id.to_owned())
@@ -129,6 +138,53 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
         app.actions.push(Action::SettingsChanged);
     }
     any
+}
+
+/// The control of `setting`, at `value`; whether it moved it.
+fn setting_control(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    id: &str,
+    setting: &ModSetting,
+    value: &mut f32,
+) -> bool {
+    match setting.kind {
+        SettingKind::Slider => {
+            let range = setting.min..=setting.max;
+            setting_slider(ui, palette, value, range, |s| s, |v| v).changed()
+        }
+        SettingKind::Switch => {
+            let mut on = *value != 0.0;
+            let changed = widgets::switch(ui, palette, &setting.label, &mut on).changed();
+            *value = f32::from(u8::from(on));
+            changed
+        }
+        SettingKind::Choice => {
+            let was = *value as usize;
+            let mut at = was;
+            let shown = setting.options.get(at).map_or("", String::as_str);
+            widgets::tidal_combo_style(ui, palette);
+            egui::ComboBox::from_id_salt(("mod-choice", id, &setting.key))
+                .icon(widgets::combo_chevron)
+                .selected_text(shown)
+                .width(200.0_f32.min(ui.available_width()))
+                .show_ui(ui, |ui| {
+                    for (index, option) in setting.options.iter().enumerate() {
+                        ui.selectable_value(&mut at, index, option);
+                    }
+                })
+                .response
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::ComboBox,
+                        true,
+                        setting.label.as_str(),
+                    )
+                });
+            *value = at as f32;
+            at != was
+        }
+    }
 }
 
 /// How long the Reload button turns after a click, in seconds. Reloading takes

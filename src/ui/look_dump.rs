@@ -69,7 +69,7 @@ pub fn looks_report(tree: &HostTree) -> Value {
             }
             if luna {
                 with(|s| {
-                    let Some(h) = s.overlay.hosts.get(&n.key) else {
+                    let Some(h) = s.overlay.host(&n.key) else {
                         return;
                     };
                     if !h.classes.is_empty() {

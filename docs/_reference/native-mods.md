@@ -4,8 +4,9 @@ description: What a native mod is, where it goes, and what its manifest and shad
 nav_order: 14
 ---
 
-A native mod changes how a part of Tidalfast is drawn. It is a folder holding
-a `mod.json` and the shaders it names, drawn by the graphics card. A mod holds
+A native mod changes how Tidalfast looks. It is a folder holding a `mod.json`:
+[styles](#styles) for the app's parts, written as in CSS, and, for those who want
+them, shaders drawn by the graphics card. A mod holds
 no program: it cannot read files, use the network or reach your sign-in. It is
 not a [TidaLuna plugin](luna-plugins.md), and neither needs the other.
 
@@ -22,7 +23,9 @@ Mods are off until you turn them on. A shader runs on
 your graphics card, and a badly written one can slow or freeze the display, so
 use mods you trust.
 
-`examples/mods/drift` in the repository is a small mod to start from.
+The repository has two small mods to start from: `examples/mods/glass`, with
+styles alone, and `examples/mods/drift`, with a shader. Point `$schema` at
+`examples/mods/mod.schema.json` and your editor completes and checks `mod.json`.
 
 ## mod.json
 
@@ -31,10 +34,11 @@ use mods you trust.
 | `api` | `1` |
 | `name` | Shown in Settings |
 | `version`, `author`, `license`, `credits`, `description`, `homepage` | Optional, shown in Settings |
-| `settings` | Optional, up to 64 sliders: `key`, `label`, `description` (optional), `min`, `max`, `default` |
+| `settings` | Optional, up to 64, see below |
+| `styles` | Optional: looks for the app's parts, see below |
+| `vars` | Optional: CSS variables, such as TIDAL's design tokens: `{ "--wave-color-solid-accent-fill": "#ff8800" }` |
 | `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out) |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
-| `player_bar` | Optional: a look for the player bar, see below. No shader |
 | `lyrics` | Optional: a look for the now-playing view's lyrics, see below. No shader |
 
 To publish a mod, put its folder anywhere that serves files over HTTPS. The
@@ -44,10 +48,57 @@ Only `mod.json` and the files it names are downloaded.
 A `key` is up to 32 lowercase letters, digits and single underscores, starts
 with a letter, and is not one of the names below. A file is at most 256 KB.
 
+## Settings
+
+Each has a `key`, a `label`, an optional `description` and a `type`:
+
+| `type` | |
+| --- | --- |
+| `slider` (when left out) | A number from `min` to `max`, starting at `default` |
+| `switch` | 0 or 1. `default` is `true` or `false` (`false` when left out) |
+| `choice` | The place of the one chosen in `options`, from 0. `default` is such a place |
+
+## Styles
+
+`styles` is a list of looks for parts of the app. No shader is needed:
+
+```json
+{
+  "part": ["footer-player", "card-cover:*"],
+  "when": ["round", "!@light"],
+  "style": { "border-radius": "{corner}px" }
+}
+```
+
+| Field | |
+| --- | --- |
+| `part` | One part's name or a list. A `*` stands for any words: `card-cover:*` is every card's cover |
+| `when` | Optional, a condition or a list that must all hold: the `key` of a setting that is on, `key=2` for one at that value, or a state below. `!` in front means not |
+| `style` | CSS properties and their values, as text. `{key}` is that setting's value |
+| `before`, `after` | The same for the boxes under and over what the part holds |
+
+To find a part's name, turn on **Settings > Mods > Show the names of parts** and
+point at it. The smallest part comes first, then those that hold it. The names
+are those TidaLuna themes reach through TIDAL's own classes.
+
+Some to start with: `sidebar`, `main`, `main-header`, `footer-player`, `cover`,
+`play-pause`, `progress-bar`, `progress-indicator`, `scrubber-bar`,
+`current-time`, `duration`, `queue-panel`, `now-playing-header`,
+`now-playing-artwork`, `card-cover:*`, `thumb:*`, `lib-row:*`.
+
+The states are `@playing`, `@now-playing` (the view is open), `@light` (the light
+look), and the quality this computer plays: `@quality-low`, `@quality-high`,
+`@quality-lossless`, `@quality-max`.
+
+Later styles win over earlier ones, and a TidaLuna theme wins over a mod. Several
+mods can style the app at once. A property Tidalfast does not know is refused with its name; one it
+knows may still do nothing on a part that has no use for it. Rules for the
+pointer (`:hover`) and pictures (`url()`) are not supported.
+
 ## Backdrop
 
-The backdrop replaces the background of the now-playing view. One mod draws
-each part of the app at a time. Tidalfast's own shading for the text stays on top unless `shade` is
+The backdrop replaces the background of the now-playing view. One mod at a
+time draws the backdrop, the cover or the lyrics. Tidalfast's own shading for the text stays on top unless `shade` is
 `false`: then the mod keeps the backdrop dark enough for white text.
 
 The shader is a GLSL fragment shader without `#version`, written for both GLSL
@@ -67,20 +118,6 @@ the title bar, which let it show, while a song is loaded. It runs on from one to
 the other. This is for Tidalfast's dark look only: the light look and TidaLuna
 themes keep their own colours. The whole window is then drawn up to 30 times a
 second while a song plays, which costs more than a still page.
-
-## Player bar
-
-`player_bar` makes the player bar a glass card with the page running on under it.
-Each value is a number or the `key` of the setting that holds it:
-
-| Field | |
-| --- | --- |
-| `tint` | How dark the glass is, 0 to 100 |
-| `blur` | How much what lies under it is blurred, in points, 0 to 100 (0 when left out) |
-| `spacing` | The gap to the window's sides and foot, in points, 0 to 64 (0 when left out) |
-| `radius` | How round its corners are, in points, 0 to 64 (0 when left out) |
-
-A TidaLuna theme that styles the bar goes first.
 
 ## Lyrics
 

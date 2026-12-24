@@ -71,7 +71,7 @@ pub fn resolve(css: &str, light: bool) -> ThemePreview {
     let p = plugin_dom::themed(&base, &o);
     let mut vars = plugin_dom::wave_tokens(&p);
     vars.extend(o.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let host = |k: &str| o.hosts.get(k);
+    let host = |k: &str| o.host(k);
     let fill = |k: &str| host(k).and_then(|h| plugin_dom::host_fill(h, &vars));
     let (page_fill, mut layers) = plugin_dom::page_layers(&o, &vars);
     let mut window = page_fill.unwrap_or(p.window);

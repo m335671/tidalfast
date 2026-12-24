@@ -2770,7 +2770,7 @@ pub fn positioned_box_in(
         if !super::on() {
             return None;
         }
-        let h = s.overlay.hosts.get(key)?;
+        let h = s.overlay.host(key)?;
         if h.hidden() {
             return None;
         }

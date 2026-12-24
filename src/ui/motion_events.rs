@@ -93,7 +93,7 @@ impl Pending {
             return;
         }
         for (key, host) in &new.hosts {
-            let old_host = old.hosts.get(key);
+            let old_host = old.host(key);
             if listens_any(&host.listens, &TRANSITION_KINDS) {
                 let before = old_host.map(|h| &h.style);
                 let empty = Style::default();

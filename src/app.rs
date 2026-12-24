@@ -659,6 +659,10 @@ pub struct App {
     /// The native mods found in the mods folder, on or off.
     pub mods: Vec<crate::mods::Found>,
     pub mod_install: crate::model::ModInstall,
+    /// The look the mods turned on give the app's parts.
+    mod_styles: crate::mods::style::Styles,
+    /// Settings, Mods: show the parts' names under the pointer.
+    pub mod_part_names: bool,
     pub softened_covers: crate::images::SoftenedCovers,
     /// The track the lyrics below are for.
     pub lyrics_uri: Option<String>,
@@ -1138,6 +1142,8 @@ impl App {
         let mut app = Self {
             mods: crate::mods::scan(&dirs.mods_dir()),
             mod_install: crate::model::ModInstall::default(),
+            mod_styles: Default::default(),
+            mod_part_names: false,
             dirs,
             settings,
             applied_proxy,
@@ -1901,6 +1907,32 @@ impl App {
         } else {
             now.position_ms
         }
+    }
+
+    /// What the mods turned on make of the app's parts, in its state now.
+    fn mod_styles(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<std::sync::Arc<crate::luna::dom::DomOverlay>> {
+        let mut states = Vec::new();
+        if let Some(now) = self.now_playing() {
+            if now.playing {
+                states.push("@playing");
+            }
+            if now.local {
+                states.push(crate::ui::player_bar::quality_state(self, &now));
+            }
+        }
+        if crate::ui::now_playing::open(self) {
+            states.push("@now-playing");
+        }
+        if ctx.theme() == egui::Theme::Light {
+            states.push("@light");
+        }
+        self.mod_styles
+            .overlay(&self.mods, &self.settings.mods, states)
+            // Naming the parts needs them described.
+            .or_else(|| self.mod_part_names.then(crate::mods::style::nothing))
     }
 
     pub fn now_playing(&self) -> Option<NowPlaying> {
@@ -14633,9 +14665,11 @@ impl App {
         let ctx = &ctx;
         self.pixels_per_point = ctx.pixels_per_point();
         self.refresh_frame_now();
+        let mod_styles = self.mod_styles(ctx);
         crate::ui::plugin_dom::begin_frame(
             ctx,
             self.plugins.luna.as_ref(),
+            mod_styles.as_ref(),
             ui.max_rect(),
             self.page(),
         );
@@ -14677,6 +14711,9 @@ impl App {
         }
         self.luna_settings_view();
         crate::ui::plugin_dom::end_frame(ctx);
+        if self.mod_part_names {
+            crate::ui::plugin_dom::show_part_names(ctx);
+        }
         crate::ui::plugin_windows::show(ctx, self.plugins.luna.as_ref());
         self.apply_actions(ctx);
         let autoscroll = self.autoscroll.finish(

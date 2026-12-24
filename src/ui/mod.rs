@@ -141,7 +141,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         now_playing::backdrop(app, ui);
     }
     let behind = signed_in && !covered && player_background::behind_pages(app, ui);
-    mod_shell::set(behind, app.settings.mods.bar(&app.mods));
+    mod_shell::set(behind);
     let own_palette = app.palette;
     if behind {
         app.palette = mod_shell::inks(own_palette);
@@ -197,7 +197,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     let sliding = !covered && slide > 0.0;
     // The page runs on under a mod's bar, and the view slides over it there.
-    let slides_over_page = sliding && player_bar::mod_look(ctx).is_some();
+    let slides_over_page = sliding && player_bar::mod_floats(ctx);
     if sliding && !slides_over_page {
         now_playing::backdrop_in(app, ui, window.translate(vec2(0.0, offset)), bar_strip);
     }
@@ -291,7 +291,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         player_bar::paint_docked_shadow(ui, slide);
         if page_under_bar {
             let _part = part!("player bar");
-            if player_bar::mod_look(ctx).is_some() {
+            if player_bar::mod_floats(ctx) {
                 sidebar::run_on_under(ui, &app.palette, bar_strip);
             }
             if slides_over_page {

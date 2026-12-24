@@ -310,6 +310,9 @@ struct State {
     /// A menu frame was marked for the theme's box this frame, over this
     /// colour ([`note_menu_fill`]).
     menu_fill: Option<Color32>,
+    /// What the frames are drawn from: whether Luna runs, and the version of
+    /// the native mods' styles (0 for none).
+    source: (bool, u64),
     #[cfg(test)]
     test_overlay: bool,
 }
@@ -317,8 +320,7 @@ struct State {
 impl State {
     fn host(&self, key: &str) -> Option<&HostOverride> {
         self.overlay
-            .hosts
-            .get(key)
+            .host(key)
             .or_else(|| self.underlay.pseudo_host(key, self.overlay.version))
     }
 }
@@ -676,39 +678,58 @@ pub fn node_drawn(id: u64, r: Rect) {
 }
 
 /// Start a frame: `luna` is the running runtime (None while Luna is off),
-/// `window` the window's rect, `page` what the main area shows.
-pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page: &Page) {
+/// `mods` the native mods' styles, `window` the window's rect, `page` what
+/// the main area shows.
+pub fn begin_frame(
+    ctx: &egui::Context,
+    luna: Option<&Luna>,
+    mods: Option<&Arc<DomOverlay>>,
+    window: Rect,
+    page: &Page,
+) {
     css::set_device_scale(ctx.pixels_per_point());
-    let Some(luna) = luna else {
-        if on() {
-            ON.with(|o| o.set(false));
-            // Luna stopped: drop everything, put the user's fonts back.
-            let had_fonts = with(|s| {
-                let had = s.fonts_key.is_some_and(|k| k != 0);
-                *s = State::default();
-                had
-            });
-            underlay::clear_claims();
-            if had_fonts {
-                crate::theme::install_plugin_fonts(ctx, &[], None);
-            }
+    let source = (luna.is_some(), mods.map_or(0, |mods| mods.version));
+    let changed = with(|s| s.source != source);
+    if on() && changed {
+        // Luna or the mods' styles came, went or changed: drop everything,
+        // put the user's fonts back.
+        let had_fonts = with(|s| {
+            let had = s.fonts_key.is_some_and(|k| k != 0);
+            *s = State::default();
+            had
+        });
+        underlay::clear_claims();
+        if had_fonts {
+            crate::theme::install_plugin_fonts(ctx, &[], None);
         }
+    }
+    with(|s| s.source = source);
+    if source == (false, 0) {
+        ON.with(|o| o.set(false));
         return;
-    };
+    }
     ON.with(|o| o.set(true));
     with(|s| {
         s.host_motion.begin(ctx);
         s.underlay.begin_frame();
         if s.luna.is_none() {
-            s.luna = Some(luna.clone());
+            s.luna = luna.cloned();
         }
         rotate_row_actions(ctx, s);
         #[cfg(test)]
         if s.test_overlay {
             return;
         }
-        let overlay = luna.dom_overlay();
-        if overlay.version != s.overlay.version {
+        let overlay = match (luna, mods) {
+            (Some(luna), _) => luna.dom_overlay(),
+            (None, Some(mods)) => Arc::clone(mods),
+            (None, None) => return,
+        };
+        if overlay.version != s.overlay.version || changed {
+            let overlay = match mods.filter(|_| luna.is_some()) {
+                Some(mods) => Arc::new(overlay.over(mods)),
+                None => overlay,
+            };
             let old = std::mem::replace(&mut s.overlay, Arc::clone(&overlay));
             let root_changed = overlay.version < old.version
                 || overlay.root_theme_version != old.root_theme_version;
@@ -731,7 +752,9 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
                 s.boxes_moved = true;
                 // A plugin reading a box now waits for this frame's
                 // layout, which the next pass's tree carries.
-                luna.drawing_boxes(s.overlay.version);
+                if let Some(luna) = luna {
+                    luna.drawing_boxes(s.overlay.version);
+                }
             }
             // The transitions and animations this overlay starts, timed
             // from now, when the UI starts drawing them.
@@ -793,6 +816,48 @@ pub fn begin_frame(ctx: &egui::Context, luna: Option<&Luna>, window: Rect, page:
     fonts_tick(ctx);
     forward_keys(ctx);
     forward_drop(ctx);
+}
+
+/// Shows the names of the parts under the pointer, for those who write mods:
+/// the smallest first, outlined. They are the ones described last frame.
+pub fn show_part_names(ctx: &egui::Context) {
+    let Some(at) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let mut under = with(|s| {
+        let nodes = s.sent.iter().flat_map(|tree| &tree.nodes);
+        nodes
+            .filter(|node| !node.key.starts_with(dom_anchors::keys::THEME_ROLES))
+            .filter_map(|node| {
+                let [x, y, w, h] = node.rect?;
+                let rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                rect.contains(at).then(|| (rect, node.key.clone()))
+            })
+            .collect::<Vec<_>>()
+    });
+    // Of two as large, the inner one comes later in the page.
+    under.reverse();
+    under.sort_by(|(a, _), (b, _)| a.area().total_cmp(&b.area()));
+    under.truncate(6);
+    let Some((rect, _)) = under.first() else {
+        return;
+    };
+    let painter = ctx.debug_painter();
+    let mark = Color32::from_rgb(255, 64, 160);
+    painter.rect_stroke(*rect, 0.0, (1.5, mark), egui::StrokeKind::Inside);
+    let names: Vec<&str> = under.iter().map(|(_, key)| key.as_str()).collect();
+    let font = crate::theme::medium(12.0);
+    let words = painter.layout_no_wrap(names.join("\n"), font, Color32::WHITE);
+    let size = words.size() + egui::vec2(16.0, 12.0);
+    let window = ctx.content_rect();
+    let beside = at + egui::vec2(16.0, 16.0);
+    let min = beside.min(window.max - size).max(window.min);
+    painter.rect_filled(
+        Rect::from_min_size(min, size),
+        6.0,
+        Color32::from_black_alpha(230),
+    );
+    painter.galley(min + egui::vec2(8.0, 6.0), words, Color32::WHITE);
 }
 
 /// Keys whose `HostOverride` was added, removed, or changed between two
@@ -992,8 +1057,8 @@ fn carry_looks_with_diff(
         *v = to;
     }
     let outline_changed = changed_keys.iter().any(|&k| {
-        old.hosts.get(k).is_some_and(|h| h.style.outline.is_some())
-            || new.hosts.get(k).is_some_and(|h| h.style.outline.is_some())
+        old.host(k).is_some_and(|h| h.style.outline.is_some())
+            || new.host(k).is_some_and(|h| h.style.outline.is_some())
     });
     if !outline_changed
         && let Some((v, _, _)) = s.outlines.as_mut()
@@ -1003,7 +1068,7 @@ fn carry_looks_with_diff(
     }
     let label_changed = changed_keys.iter().any(|&k| {
         let has_label = |o: &DomOverlay| {
-            o.hosts.get(k).is_some_and(|h| {
+            o.host(k).is_some_and(|h| {
                 h.before.as_ref().is_some_and(|p| p.content.is_some())
                     || h.after.as_ref().is_some_and(|p| p.content.is_some())
             })
@@ -2173,7 +2238,7 @@ fn paint_host_outlines(ctx: &egui::Context, s: &mut State) {
         let mut width = o.width;
         let mut offset = o.offset;
         let mut rad = o.radius;
-        if let Some(h) = s.overlay.hosts.get(&o.key)
+        if let Some(h) = s.overlay.host(&o.key)
             && h.style.transform.is_some()
         {
             let written = css::resolve_vars(h.style.transform.as_deref().unwrap_or(""), &s.vars);
@@ -2397,8 +2462,7 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
     // (element-hider) on the element under the pointer.
     let doc_listens = |kind: &str| {
         s.overlay
-            .hosts
-            .get("")
+            .host("")
             .is_some_and(|h| h.listens.iter().any(|l| l == kind))
     };
     if doc_listens("contextmenu")
@@ -2436,8 +2500,7 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
             || match &t {
                 DomTarget::Host(key) => s
                     .overlay
-                    .hosts
-                    .get(key)
+                    .host(key)
                     .is_some_and(|h| h.listens.iter().any(|l| l == "click")),
                 DomTarget::Node(_) => false,
             };
@@ -2527,7 +2590,7 @@ fn pointer_events(ctx: &egui::Context, s: &mut State, floats: &[(String, Rect)],
     // Moves go out while a document-level listener wants them (oneko), or
     // to a plugin element under the pointer that listens itself.
     let moves = under.is_some_and(|(_, _, m)| m)
-        || s.overlay.hosts.get("").is_some_and(|h| {
+        || s.overlay.host("").is_some_and(|h| {
             h.listens
                 .iter()
                 .any(|l| l == "mousemove" || l == "pointermove")
@@ -3651,14 +3714,11 @@ pub fn body_fill() -> Option<Color32> {
     }
     with(|s| {
         let o = &s.overlay;
-        let container = o
-            .hosts
-            .get(dom_anchors::keys::MAIN_CONTAINER)
-            .is_some_and(|h| {
-                has_bg_image(h.style.background_image.as_deref())
-                    || style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
-                        .is_some_and(|c| c.a() > 0)
-            });
+        let container = o.host(dom_anchors::keys::MAIN_CONTAINER).is_some_and(|h| {
+            has_bg_image(h.style.background_image.as_deref())
+                || style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
+                    .is_some_and(|c| c.a() > 0)
+        });
         if container
             || o.page.background_color.is_some()
             || has_bg_image(o.page.background_image.as_deref())
@@ -3688,7 +3748,7 @@ pub fn queue_column_fill(page: Color32) -> Option<Color32> {
     }
     let behind = with(|s| {
         let o = &s.overlay;
-        if let Some(h) = o.hosts.get(dom_anchors::keys::MAIN_CONTAINER) {
+        if let Some(h) = o.host(dom_anchors::keys::MAIN_CONTAINER) {
             if has_bg_image(h.style.background_image.as_deref()) {
                 return None;
             }
@@ -3704,7 +3764,7 @@ pub fn queue_column_fill(page: Color32) -> Option<Color32> {
         style_color(&o.page, |s| s.background_color.as_ref(), &s.vars)
             .filter(|c| c.a() > 0)
             .or_else(|| {
-                let main_themed = o.hosts.get(dom_anchors::keys::MAIN).is_some_and(|h| {
+                let main_themed = o.host(dom_anchors::keys::MAIN).is_some_and(|h| {
                     style_color(&h.style, |s| s.background_color.as_ref(), &s.vars)
                         .is_some_and(|c| c.a() > 0)
                 });
@@ -3988,8 +4048,7 @@ pub fn tidal_panel_text(palette: Palette, panel: SidePanel) -> Palette {
 /// TIDAL's rule. `None` keeps the accent.
 fn queue_accent(o: &DomOverlay) -> Option<Color32> {
     let role = o
-        .hosts
-        .get(dom_anchors::keys::QUEUE_ROLE_PLAYING)
+        .host(dom_anchors::keys::QUEUE_ROLE_PLAYING)
         .and_then(|h| style_color(&h.style, |s| s.color.as_ref(), &o.vars).filter(|c| c.a() > 0));
     role.or_else(|| {
         o.vars
@@ -4010,7 +4069,7 @@ pub enum SidePanel {
 fn tidal_text_roles(o: &DomOverlay, panel: SidePanel) -> (Color32, Color32, Color32) {
     use dom_anchors::keys;
     let role = |key: &str| {
-        let h = o.hosts.get(key)?;
+        let h = o.host(key)?;
         style_color(&h.style, |s| s.color.as_ref(), &o.vars).filter(|c| c.a() > 0)
     };
     let (text_key, secondary_key) = match panel {
@@ -4982,7 +5041,7 @@ fn nav_style_now(key: &str) -> Option<NavStyle> {
 /// fill. The sidebar is that black with no theme, and a theme that colours
 /// the sidebar alone shows a black band there.
 pub fn library_heading_box(dark: bool) -> Option<Color32> {
-    if !on() || !dark || with(|s| s.overlay.hosts.is_empty()) {
+    if !over_tidal() || !dark || with(|s| !s.overlay.has_hosts()) {
         return None;
     }
     let tidal = with(|s| {
@@ -5301,8 +5360,7 @@ pub fn cloud_pill(r: Rect, palette: &Palette) -> Option<NavStyle> {
         let main_styled = solid_fill(dom_anchors::keys::MAIN).is_some()
             || with(|s| {
                 s.overlay
-                    .hosts
-                    .get(dom_anchors::keys::MAIN)
+                    .host(dom_anchors::keys::MAIN)
                     .is_some_and(|h| h.style.color.is_some())
             });
         style.color = explicit.or_else(|| main_styled.then_some(palette.text));
@@ -8079,7 +8137,7 @@ pub fn theme_layout(ctx: &egui::Context) -> Option<Arc<super::theme_layout::Them
     }
     let size = ctx.content_rect().size();
     with(|s| {
-        if s.overlay.hosts.is_empty() {
+        if !s.overlay.has_hosts() {
             return None;
         }
         let key = (
@@ -8087,39 +8145,39 @@ pub fn theme_layout(ctx: &egui::Context) -> Option<Arc<super::theme_layout::Them
             [size.x.round() as u32, size.y.round() as u32],
         );
         if s.layout.as_ref().is_none_or(|(k, _)| *k != key) {
-            let hosts = &s.overlay.hosts;
+            let hosts = |key: &str| s.overlay.host(key);
             let mut layout = super::theme_layout::resolve(
-                hosts.get(dom_anchors::keys::FOOTER),
-                hosts.get(dom_anchors::keys::SIDEBAR),
-                hosts.get(dom_anchors::keys::HEADER),
-                hosts.get(dom_anchors::keys::MAIN),
+                hosts(dom_anchors::keys::FOOTER),
+                hosts(dom_anchors::keys::SIDEBAR),
+                hosts(dom_anchors::keys::HEADER),
+                hosts(dom_anchors::keys::MAIN),
                 &s.vars,
                 [size.x, size.y],
             );
             layout.flow = super::theme_layout::flow(
                 super::theme_layout::FlowHosts {
-                    bar: hosts.get(dom_anchors::keys::BAR),
-                    content_area: hosts.get(dom_anchors::keys::CONTENT_AREA),
-                    header: hosts.get(dom_anchors::keys::HEADER),
-                    header_bar: hosts.get(dom_anchors::keys::HEADER_BAR),
-                    main: hosts.get(dom_anchors::keys::MAIN),
-                    main_content: hosts.get(dom_anchors::keys::MAIN_CONTENT),
-                    queue_wrapper: hosts.get(dom_anchors::keys::QUEUE_WRAPPER),
-                    queue_panel: hosts.get(dom_anchors::keys::QUEUE_PANEL),
-                    sidebar: hosts.get(dom_anchors::keys::SIDEBAR),
-                    sidebar_nav: hosts.get(dom_anchors::keys::SIDEBAR_NAV),
+                    bar: hosts(dom_anchors::keys::BAR),
+                    content_area: hosts(dom_anchors::keys::CONTENT_AREA),
+                    header: hosts(dom_anchors::keys::HEADER),
+                    header_bar: hosts(dom_anchors::keys::HEADER_BAR),
+                    main: hosts(dom_anchors::keys::MAIN),
+                    main_content: hosts(dom_anchors::keys::MAIN_CONTENT),
+                    queue_wrapper: hosts(dom_anchors::keys::QUEUE_WRAPPER),
+                    queue_panel: hosts(dom_anchors::keys::QUEUE_PANEL),
+                    sidebar: hosts(dom_anchors::keys::SIDEBAR),
+                    sidebar_nav: hosts(dom_anchors::keys::SIDEBAR_NAV),
                 },
                 &s.vars,
                 [size.x, size.y],
             );
             layout.queue_wrapper_margin = super::theme_layout::queue_wrapper_margin(
-                hosts.get(dom_anchors::keys::QUEUE_WRAPPER),
+                hosts(dom_anchors::keys::QUEUE_WRAPPER),
                 &s.vars,
                 [size.x, size.y],
             );
             layout.queue = super::theme_layout::queue_box(
-                hosts.get(dom_anchors::keys::QUEUE_WRAPPER),
-                hosts.get(dom_anchors::keys::QUEUE_PANEL),
+                hosts(dom_anchors::keys::QUEUE_WRAPPER),
+                hosts(dom_anchors::keys::QUEUE_PANEL),
                 &s.vars,
                 [size.x, size.y],
             );
@@ -9049,7 +9107,7 @@ pub fn menu_look() -> Option<MenuLook> {
 }
 
 fn menu_look_in(o: &DomOverlay, vars: &BTreeMap<String, String>) -> Option<MenuLook> {
-    let h = o.hosts.get(dom_anchors::keys::THEME_MENU)?;
+    let h = o.host(dom_anchors::keys::THEME_MENU)?;
     let own = style_color(&h.style, |s| s.background_color.as_ref(), vars);
     let before = h
         .before
@@ -9057,8 +9115,7 @@ fn menu_look_in(o: &DomOverlay, vars: &BTreeMap<String, String>) -> Option<MenuL
         .and_then(|b| style_color(b, |s| s.background_color.as_ref(), vars))
         .filter(|c| c.a() > 0);
     let popover = o
-        .hosts
-        .get(dom_anchors::keys::THEME_MENU_BOX)
+        .host(dom_anchors::keys::THEME_MENU_BOX)
         .and_then(|b| pill_fill(b, vars))
         .filter(|c| c.a() > 0);
     let clear = own.is_some_and(|c| c.a() == 0) && before.is_none() && popover.is_none();
@@ -9784,9 +9841,7 @@ fn click_target(s: &State, pos: egui::Pos2) -> Option<String> {
         return Some(key.clone());
     }
     match target_at(s, pos) {
-        DomTarget::Host(key) if s.overlay.hosts.get(&key).is_some_and(|h| h.cancels_click) => {
-            Some(key)
-        }
+        DomTarget::Host(key) if s.overlay.host(&key).is_some_and(|h| h.cancels_click) => Some(key),
         _ => None,
     }
 }
@@ -9868,9 +9923,9 @@ fn secondary_press(pos: egui::Pos2, m: egui::Modifiers) -> bool {
     let Some((luna, event)) = with(|s| {
         let target = target_at(s, pos);
         let heard = |listens: &[String]| listens.iter().any(|l| l == "contextmenu");
-        let listened = s.overlay.hosts.get("").is_some_and(|h| heard(&h.listens))
+        let listened = s.overlay.host("").is_some_and(|h| heard(&h.listens))
             || match &target {
-                DomTarget::Host(key) => s.overlay.hosts.get(key).is_some_and(|h| heard(&h.listens)),
+                DomTarget::Host(key) => s.overlay.host(key).is_some_and(|h| heard(&h.listens)),
                 DomTarget::Node(id) => {
                     fn find(
                         nodes: &[crate::luna::dom::VNode],
@@ -10166,6 +10221,12 @@ pub fn is_themed() -> bool {
     with(|s| s.theme.as_ref().is_some_and(|(_, _, p)| p.themed))
 }
 
+/// Whether the styles were written over TIDAL's own look (Luna's), which is
+/// then drawn where Tidalfast's differs. A native mod's are over Tidalfast's.
+pub fn over_tidal() -> bool {
+    on() && with(|s| s.source.0)
+}
+
 /// Whether any Luna theme or stylesheet has active visual overrides (palette
 /// changes, host CSS rules, or root CSS variables). False when Luna is off or
 /// enabled with no active theme/styles.
@@ -10174,7 +10235,8 @@ pub fn has_visual_theme() -> bool {
         return false;
     }
     with(|s| {
-        s.has_host_styles
+        // A native mod's styles leave the rest Tidalfast's own.
+        s.source.0 && s.has_host_styles
             || !s.overlay.vars.is_empty()
             || s.theme.as_ref().is_some_and(|(_, _, p)| p.themed)
     })
@@ -10380,7 +10442,7 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
         })
     };
     let host_color = |key: &str| {
-        let v = o.hosts.get(key)?.style.color.as_deref()?;
+        let v = o.host(key)?.style.color.as_deref()?;
         css::color(&css::resolve_vars(v, &o.vars)).filter(|c| c.a() > 0)
     };
     let page_bg = o
@@ -10396,16 +10458,14 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
     // TIDAL's main container sits behind the sidebar and the page: a theme
     // that paints it (and clears those) gives the window its colour.
     let container_bg = o
-        .hosts
-        .get(dom_anchors::keys::MAIN_CONTAINER)
+        .host(dom_anchors::keys::MAIN_CONTAINER)
         .and_then(|h| h.style.background_color.as_deref())
         .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
         .filter(|c| c.a() >= 128);
     // `#main`, the page itself: a theme that paints it (TidalCustomTheme's
     // pink) and names no token puts the page's text on that colour.
     let main_bg = o
-        .hosts
-        .get(dom_anchors::keys::MAIN)
+        .host(dom_anchors::keys::MAIN)
         .and_then(|h| h.style.background_color.as_deref())
         .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
         .filter(|c| c.a() >= 128);
@@ -10596,15 +10656,13 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
     // it when the menu itself is see-through (the cotton candy family's
     // gradient: its mean colour).
     if let Some(c) = o
-        .hosts
-        .get(dom_anchors::keys::THEME_MENU)
+        .host(dom_anchors::keys::THEME_MENU)
         .and_then(|h| h.style.background_color.as_deref())
         .and_then(|v| css::color(&css::resolve_vars(v, &o.vars)))
         .filter(|c| c.a() > 0)
         // A see-through menu painted by its `::before` (Lunallena's glass).
         .or_else(|| {
-            o.hosts
-                .get(dom_anchors::keys::THEME_MENU)?
+            o.host(dom_anchors::keys::THEME_MENU)?
                 .before
                 .as_ref()
                 .and_then(|b| b.background_color.as_deref())
@@ -10612,8 +10670,7 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
                 .filter(|c| c.a() > 0)
         })
         .or_else(|| {
-            o.hosts
-                .get(dom_anchors::keys::THEME_MENU_BOX)
+            o.host(dom_anchors::keys::THEME_MENU_BOX)
                 .and_then(|h| pill_fill(h, &o.vars))
                 .filter(|c| c.a() > 0)
         })
@@ -10646,8 +10703,7 @@ pub fn themed(base: &Palette, o: &DomOverlay) -> Palette {
 /// translucent glows over its colour keeps that colour.
 fn painted_container(o: &DomOverlay) -> Option<Color32> {
     let image = o
-        .hosts
-        .get(dom_anchors::keys::MAIN_CONTAINER)?
+        .host(dom_anchors::keys::MAIN_CONTAINER)?
         .style
         .background_image
         .as_deref()?;
@@ -10822,7 +10878,7 @@ pub fn footer_under_glass(fill: Color32, under: Color32) -> Color32 {
 /// theme that hides it (Sunken Tidal, the cotton candy family) or draws a
 /// line in it (Lunallena) keeps the glass.
 pub fn footer_glass() -> bool {
-    if !on() {
+    if !over_tidal() {
         return false;
     }
     host(dom_anchors::keys::FOOTER, |h, vars| {
@@ -10946,7 +11002,7 @@ pub fn surface(key: &str, native: Color32) -> Color32 {
 
 /// Whether a plugin made `key`'s text selectable (`user-select: text`).
 pub fn selectable(key: &str) -> bool {
-    on() && with(|s| s.overlay.hosts.get(key).is_some_and(|h| h.selectable))
+    on() && with(|s| s.overlay.host(key).is_some_and(|h| h.selectable))
 }
 
 /// The `::selection` colours on `key`: highlight and text, each when set.
@@ -10955,7 +11011,7 @@ pub fn selection_colors(key: &str) -> (Option<Color32>, Option<Color32>) {
         return (None, None);
     }
     with(|s| {
-        let Some(st) = s.overlay.hosts.get(key).and_then(|h| h.selection.as_ref()) else {
+        let Some(st) = s.overlay.host(key).and_then(|h| h.selection.as_ref()) else {
             return (None, None);
         };
         (
@@ -10987,8 +11043,7 @@ fn see_through() -> bool {
     on() && (with(|s| {
         has_bg_image(s.overlay.page.background_image.as_deref())
             || s.overlay
-                .hosts
-                .get(dom_anchors::keys::MAIN_CONTAINER)
+                .host(dom_anchors::keys::MAIN_CONTAINER)
                 .is_some_and(|h| has_bg_image(h.style.background_image.as_deref()))
     }) || super::plugin_slots::has_backdrop())
 }
@@ -11040,7 +11095,7 @@ pub fn frosted(key: &str, fill: Color32, base: Color32) -> Color32 {
         return fill;
     }
     let blurs = with(|s| {
-        let h = s.overlay.hosts.get(key)?;
+        let h = s.overlay.host(key)?;
         let f = css::resolve_vars(h.style.backdrop_filter.as_deref()?, &s.vars);
         super::plugin_slots::blur_points(&f, s.frame.viewport)
     })
@@ -11068,6 +11123,7 @@ fn overlay_has_host_styles(o: &DomOverlay) -> bool {
     o.hosts
         .iter()
         .any(|(k, h)| !k.is_empty() && h.has_visual_override())
+        || !o.patterns.is_empty()
 }
 
 pub(super) fn hash_host(h: &HostOverride) -> u64 {
@@ -15067,8 +15123,7 @@ fn clip_mesh_inner(
 /// which in TIDAL is every word on the page.
 pub(crate) fn page_font_family(o: &DomOverlay) -> Option<&str> {
     o.page.font_family.as_deref().or_else(|| {
-        o.hosts
-            .get(dom_anchors::keys::THEME_TEXT)?
+        o.host(dom_anchors::keys::THEME_TEXT)?
             .style
             .font_family
             .as_deref()
@@ -15885,6 +15940,7 @@ pub(crate) fn test_overlay(overlay: Option<DomOverlay>) {
                 s.nav_blur = None;
                 s.theme_boxes = None;
                 s.moving_layers.clear();
+                s.source = (true, 0);
                 s.test_overlay = true;
             });
         }

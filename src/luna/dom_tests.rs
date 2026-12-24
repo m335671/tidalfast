@@ -3679,7 +3679,7 @@ unloads.add(() => clearInterval(id));
         };
         let mut out = (None, None);
         let mut output = ctx.run_ui(input, |ui| {
-            pd::begin_frame(ui.ctx(), Some(&luna), rect, &crate::model::Page::Home);
+            pd::begin_frame(ui.ctx(), Some(&luna), None, rect, &crate::model::Page::Home);
             out = (
                 pd::anchor_look(keys::FOOTER),
                 pd::overlay().map(|o| o.version),
@@ -3800,7 +3800,13 @@ unloads.add(() => clearInterval(id));
     assert!(kept > 0, "no frame kept the looks while the counter ticked");
     // Luna off: the window's state starts over.
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        pd::begin_frame(ui.ctx(), None, ui.max_rect(), &crate::model::Page::Home);
+        pd::begin_frame(
+            ui.ctx(),
+            None,
+            None,
+            ui.max_rect(),
+            &crate::model::Page::Home,
+        );
     });
     output.textures_delta.clear();
     finish(luna, dir);
@@ -3835,7 +3841,7 @@ document.head.append(st);
         };
         let mut look = None;
         let mut output = ctx.run_ui(input, |ui| {
-            pd::begin_frame(ui.ctx(), Some(&luna), rect, &crate::model::Page::Home);
+            pd::begin_frame(ui.ctx(), Some(&luna), None, rect, &crate::model::Page::Home);
             look = pd::anchor_look(keys::FOOTER);
             let bar = egui::Rect::from_min_size(egui::pos2(0.0, h - 90.0), egui::vec2(w, 90.0));
             pd::paint_host_layers_rounded(ui, keys::FOOTER, bar, Some(egui::CornerRadius::ZERO));
@@ -3889,7 +3895,13 @@ document.head.append(st);
         (Some(160.0), Some(13), Some(13))
     );
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        pd::begin_frame(ui.ctx(), None, ui.max_rect(), &crate::model::Page::Home);
+        pd::begin_frame(
+            ui.ctx(),
+            None,
+            None,
+            ui.max_rect(),
+            &crate::model::Page::Home,
+        );
     });
     output.textures_delta.clear();
     finish(luna, dir);

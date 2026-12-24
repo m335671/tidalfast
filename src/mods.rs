@@ -6,6 +6,7 @@
 //! until the user turns it on.
 
 pub mod install;
+pub mod style;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -23,11 +24,6 @@ const MAX_SETTINGS: usize = 64;
 const SOURCE_FILE: &str = ".source";
 /// The longest a cover may take to change, in seconds.
 const MAX_TRANSITION: f32 = 15.0;
-/// The most the player bar's corners are rounded, or its gap to the window's
-/// edges, in points.
-const MAX_BAR_GAP: f32 = 64.0;
-/// The most the page is blurred under the player bar, in points.
-const MAX_BAR_BLUR: f32 = 100.0;
 /// The furthest the line being sung moves in, in points.
 const MAX_LYRICS_SHIFT: f32 = 64.0;
 /// The most a line of lyrics is blurred, in percent of its letters' size.
@@ -63,20 +59,61 @@ pub struct Manifest {
     pub settings: Vec<ModSetting>,
     backdrop: Option<HookEntry>,
     cover: Option<HookEntry>,
-    player_bar: Option<BarEntry>,
     lyrics: Option<LyricsEntry>,
+    /// Looks for the app's parts.
+    #[serde(default)]
+    styles: Vec<style::Rule>,
+    /// CSS variables, TIDAL's design tokens among them.
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
 }
 
-/// A slider, handed to the mod's shaders as `u_<key>`.
+/// How a setting is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingKind {
+    #[default]
+    Slider,
+    /// 0 or 1.
+    Switch,
+    /// The place in `options`, from 0.
+    Choice,
+}
+
+/// A setting, handed to the mod's shaders as `u_<key>`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ModSetting {
     pub key: String,
     pub label: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, rename = "type")]
+    pub kind: SettingKind,
+    #[serde(default)]
     pub min: f32,
+    #[serde(default = "one")]
     pub max: f32,
+    #[serde(default, deserialize_with = "number_or_bool")]
     pub default: f32,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn number_or_bool<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Bool(bool),
+        Number(f32),
+    }
+    Ok(match Either::deserialize(from)? {
+        Either::Bool(on) => f32::from(u8::from(on)),
+        Either::Number(number) => number,
+    })
 }
 
 /// A number, or the key of the setting that holds it.
@@ -113,21 +150,6 @@ struct HookEntry {
     /// The backdrop's: draw it behind every page too.
     #[serde(default)]
     everywhere: bool,
-}
-
-/// The player bar as a dark glass card over the page.
-#[derive(Clone, Debug, Deserialize)]
-struct BarEntry {
-    /// Its corners, and its gap to the window's edges, in points.
-    #[serde(default = "none")]
-    radius: Amount,
-    #[serde(default = "none")]
-    spacing: Amount,
-    /// How dark it is, from 0 to 100.
-    tint: Amount,
-    /// How much what lies under it is blurred, in points.
-    #[serde(default = "none")]
-    blur: Amount,
 }
 
 /// The words of the now-playing view.
@@ -182,16 +204,6 @@ fn none() -> Amount {
     Amount::Fixed(0.0)
 }
 
-/// The player bar's look, as the mod's settings stand.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BarLook {
-    pub radius: f32,
-    pub spacing: f32,
-    /// 0 to 1.
-    pub tint: f32,
-    pub blur: f32,
-}
-
 fn yes() -> bool {
     true
 }
@@ -220,6 +232,8 @@ pub struct Hook {
 
 #[derive(Debug)]
 pub struct Mod {
+    /// Tells one reading of a mod from the next.
+    pub serial: u64,
     pub manifest: Manifest,
     /// Behind the now-playing view.
     pub backdrop: Option<Arc<Hook>>,
@@ -277,17 +291,23 @@ pub fn scan(dir: &Path) -> Vec<Found> {
 }
 
 fn load(dir: &Path) -> Result<Mod, String> {
-    let manifest: Manifest =
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let next = || SERIAL.fetch_add(1, Ordering::Relaxed);
+    let mut manifest: Manifest =
         serde_json::from_str(&read(dir, "mod.json")?).map_err(|e| format!("mod.json: {e}"))?;
+    for setting in &mut manifest.settings {
+        if setting.kind == SettingKind::Choice {
+            setting.max = setting.options.len().saturating_sub(1) as f32;
+        }
+    }
     check(&manifest)?;
     let hook = |entry: &Option<HookEntry>| -> Result<Option<Arc<Hook>>, String> {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let Some(entry) = entry else {
             return Ok(None);
         };
         Ok(Some(Arc::new(Hook {
             shader: Shader {
-                serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                serial: next(),
                 source: read(dir, &entry.shader)?,
                 error: OnceLock::new(),
             },
@@ -303,6 +323,7 @@ fn load(dir: &Path) -> Result<Mod, String> {
     };
     let (backdrop, cover) = (hook(&manifest.backdrop)?, hook(&manifest.cover)?);
     Ok(Mod {
+        serial: next(),
         manifest,
         backdrop,
         cover,
@@ -366,17 +387,10 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("mod.json: setting {key:?} has no valid range"));
         }
     }
+    style::check(manifest)?;
     let transitions = manifest
         .hooks()
         .filter_map(|hook| Some(("transition", hook.transition.as_ref()?, 0.0, MAX_TRANSITION)));
-    let bar = manifest.player_bar.iter().flat_map(|bar| {
-        [
-            ("radius", &bar.radius, 0.0, MAX_BAR_GAP),
-            ("spacing", &bar.spacing, 0.0, MAX_BAR_GAP),
-            ("tint", &bar.tint, 0.0, 100.0),
-            ("blur", &bar.blur, 0.0, MAX_BAR_BLUR),
-        ]
-    });
     let lyrics = manifest.lyrics.iter().flat_map(|lyrics| {
         [
             ("size", &lyrics.size, 50.0, 200.0),
@@ -387,7 +401,7 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             ("unsung_size", &lyrics.unsung_size, 50.0, 100.0),
         ]
     });
-    for (name, amount, min, max) in transitions.chain(bar).chain(lyrics) {
+    for (name, amount, min, max) in transitions.chain(lyrics) {
         if !amount.within(min, max, &manifest.settings) {
             return Err(format!(
                 "mod.json: {name} must be {min} to {max}, or a setting that is"
@@ -437,10 +451,9 @@ impl ModSettings {
             Ok(found) => [
                 found.backdrop.is_some(),
                 found.cover.is_some(),
-                found.manifest.player_bar.is_some(),
                 found.manifest.lyrics.is_some(),
             ],
-            Err(_) => [false; 4],
+            Err(_) => [false; 3],
         };
         if let Some(parts) = mods.iter().find(|entry| entry.id == id).map(draws) {
             for other in mods {
@@ -461,19 +474,6 @@ impl ModSettings {
     /// [`Self::backdrop`], for the change of cover.
     pub fn cover(&self, mods: &[Found]) -> Option<(Arc<Hook>, Vec<f32>)> {
         self.hook(mods, |found| found.cover.as_ref())
-    }
-
-    /// The look the turned-on mod gives the player bar.
-    pub fn bar(&self, mods: &[Found]) -> Option<BarLook> {
-        self.look(mods, |manifest, value| {
-            let bar = manifest.player_bar.as_ref()?;
-            Some(BarLook {
-                radius: value(&bar.radius),
-                spacing: value(&bar.spacing),
-                tint: value(&bar.tint) / 100.0,
-                blur: value(&bar.blur),
-            })
-        })
     }
 
     /// The look the turned-on mod gives the now-playing view's words.
@@ -575,45 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_gives_the_player_bar_a_look_from_its_settings() {
-        let root = crate::paths::unique_test_dir("mods-bar");
-        let bar = |id: &str, bar: &str| {
-            write(
-                &root,
-                id,
-                &format!(
-                    r#"{{"api": 1, "name": "x", "player_bar": {bar},
-                    "settings": [{{"key": "gap", "label": "l", "min": 0, "max": 50, "default": 10}},
-                    {{"key": "far", "label": "l", "min": 0, "max": 500, "default": 10}}]}}"#
-                ),
-            );
-        };
-        bar("a", r#"{"spacing": "gap", "tint": 50, "blur": 15}"#);
-        bar("b", r#"{"tint": 0}"#);
-        bar("far", r#"{"spacing": "far", "tint": 50}"#);
-        bar("missing", r#"{"spacing": "nothing", "tint": 50}"#);
-        let mods = scan(&root);
-        for entry in &mods {
-            assert_eq!(entry.found.is_ok(), entry.id.len() == 1, "{}", entry.id);
-        }
-        let mut settings = ModSettings::default();
-        assert_eq!(settings.bar(&mods), None);
-        settings.set_enabled(&mods, "b", true);
-        settings.set_enabled(&mods, "a", true);
-        assert_eq!(settings.enabled.len(), 1, "one mod draws the bar");
-        settings.values = [("a".into(), [("gap".into(), 20.0)].into())].into();
-        assert_eq!(
-            settings.bar(&mods),
-            Some(BarLook {
-                radius: 0.0,
-                spacing: 20.0,
-                tint: 0.5,
-                blur: 15.0
-            })
-        );
-    }
-
-    #[test]
     fn a_mod_gives_the_lyrics_a_look_and_the_rest_stays_the_apps_own() {
         let root = crate::paths::unique_test_dir("mods-lyrics");
         for (id, lyrics) in [
@@ -637,7 +598,6 @@ mod tests {
         let mut settings = ModSettings::default();
         assert_eq!(settings.lyrics(&mods), None);
         settings.set_enabled(&mods, "a", true);
-        assert_eq!(settings.bar(&mods), None);
         assert_eq!(
             settings.lyrics(&mods),
             Some(LyricsLook {

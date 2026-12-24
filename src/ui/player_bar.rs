@@ -95,23 +95,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let own = plugin_dom::footer_under_glass(own?, palette.window);
             (own.a() < 255).then_some((backdrop, own))
         });
-    // A mod's look for the bar, unless a theme styles it.
-    let backdrop = match mod_look(ui.ctx()) {
-        Some(look) if backdrop.is_none() => {
-            let blur = super::backdrop::Backdrop {
-                blur: look.blur,
-                rows: Vec::new(),
-            };
-            let alpha = (look.tint * 255.0).round() as u8;
-            let own = if palette.dark || over_view > 0.0 {
-                Color32::from_black_alpha(alpha)
-            } else {
-                Color32::from_white_alpha(alpha)
-            };
-            Some((std::sync::Arc::new(blur), own))
-        }
-        _ => backdrop,
-    };
     let fill = if backdrop.is_some() {
         Color32::TRANSPARENT
     } else if floating.is_some() && over_view < 1.0 {
@@ -333,17 +316,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The floating bar a theme the user applied asks for, else a mod's.
+/// Whether a native mod floats the bar: glass over the page and nothing else.
+pub fn mod_floats(ctx: &egui::Context) -> bool {
+    floating(ctx).is_some() && !plugin_dom::over_tidal()
+}
+
+/// The floating bar the user's theme or mod asks for.
 fn floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
-    themed_floating(ctx).or_else(super::mod_shell::floating)
-}
-
-/// The look a mod gives the bar, unless a theme floats it its own way.
-pub fn mod_look(ctx: &egui::Context) -> Option<crate::mods::BarLook> {
-    super::mod_shell::bar().filter(|_| themed_floating(ctx).is_none())
-}
-
-fn themed_floating(ctx: &egui::Context) -> Option<crate::ui::theme_layout::Floating> {
     plugin_dom::theme_layout(ctx).and_then(|l| l.player_bar)
 }
 
@@ -398,7 +377,7 @@ pub fn show_over_page(app: &mut App, ui: &mut egui::Ui, window: Rect) {
 /// them in TIDAL; the bar's own fill lies over the rest. Faded out with
 /// the now-playing view up (`.nowPlayingVisible::before { opacity: 0 }`).
 pub fn paint_shade(ui: &egui::Ui, window: Rect, view: f32) {
-    if view >= 1.0 || !plugin_dom::footer_shade() || mod_look(ui.ctx()).is_some() {
+    if view >= 1.0 || !plugin_dom::footer_shade() || mod_floats(ui.ctx()) {
         return;
     }
     let top_gap = floating(ui.ctx()).map_or(0.0, |f| f32::from(f.gaps.top));
@@ -2207,14 +2186,8 @@ fn extras(
     run.slot(ui, 0, keys::UTILITY, Position::Append);
     // The quality pill sits at the bar's far right, as in TIDAL. Only this
     // computer's playback knows what it actually plays.
-    if let Some(now) = now.filter(|now| now.local)
-        && let Some(mut badge) = app
-            .local
-            .format
-            .as_ref()
-            .and_then(quality_badge)
-            .or_else(|| Some(expected_quality_badge(app.badge_quality(now))))
-    {
+    if let Some(now) = now.filter(|now| now.local) {
+        let mut badge = badge(app, now);
         // Exclusive output that reaches the device untouched.
         if app.local.output.bit_perfect {
             badge.detail = format!("{} · {}", badge.detail, gettext(app.locale, "Bit-perfect"));
@@ -2734,6 +2707,23 @@ pub(crate) fn quality_badge(format: &crate::tidal_engine::StreamFormat) -> Optio
         detail,
         quality,
     })
+}
+
+/// The badge of what this computer plays.
+fn badge(app: &App, now: &NowPlaying) -> QualityBadge {
+    let actual = app.local.format.as_ref().and_then(quality_badge);
+    actual.unwrap_or_else(|| expected_quality_badge(app.badge_quality(now)))
+}
+
+/// The quality of what plays, as a mod's styles know it.
+pub(crate) fn quality_state(app: &App, now: &NowPlaying) -> &'static str {
+    use crate::tidal_engine::Quality;
+    match badge(app, now).quality {
+        Quality::HiResLossless => "@quality-max",
+        Quality::Lossless => "@quality-lossless",
+        Quality::High => "@quality-high",
+        Quality::Low => "@quality-low",
+    }
 }
 
 fn expected_quality_badge(quality: crate::tidal_engine::Quality) -> QualityBadge {

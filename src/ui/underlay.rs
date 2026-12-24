@@ -1381,7 +1381,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 scope[i] = parent_idx.and_then(|p| scope[p]);
             }
             let above = parent_idx.is_some_and(|p| hidden[p]);
-            let own_hidden = s.overlay.hosts.get(&node.key).is_some_and(|h| h.hidden());
+            let own_hidden = s.overlay.host(&node.key).is_some_and(|h| h.hidden());
             hidden[i] = above || own_hidden;
             if np_covers {
                 let above_np_root = matches!(
@@ -1444,8 +1444,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             if let Some(r) = own.filter(|r| r.is_positive()) {
                 let key = s
                     .overlay
-                    .hosts
-                    .get(&node.key)
+                    .host(&node.key)
                     .filter(|h| {
                         h.style.color.is_some() && !ink_holds[i] && !words_claimed(&node.key)
                     })
@@ -1454,8 +1453,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 inked.push((layer, r, key));
                 let own_ts = s
                     .overlay
-                    .hosts
-                    .get(&node.key)
+                    .host(&node.key)
                     .and_then(|h| h.style.text_shadow.as_deref());
                 text_shadow_owner[i] = match own_ts {
                     Some(raw) => {
@@ -1478,32 +1476,29 @@ pub(super) fn flush(ctx: &egui::Context) {
                                 return hit.clone();
                             }
                             let parsed =
-                                s.overlay
-                                    .hosts
-                                    .get(owner_key.as_str())
-                                    .and_then(|owner_host| {
-                                        let em = owner_host
-                                            .style
-                                            .font_size
-                                            .as_deref()
-                                            .and_then(|v| {
-                                                super::css::length(
-                                                    &super::resolve_vars_cow(v, &s.vars),
-                                                    14.0,
-                                                    14.0,
-                                                    s.frame.viewport,
-                                                )
-                                            })
-                                            .filter(|n| *n > 0.0)
-                                            .unwrap_or(14.0);
-                                        let layers = super::super::theme_layout::text_shadows(
-                                            owner_host.style.text_shadow.as_deref(),
-                                            &s.vars,
-                                            s.frame.viewport,
-                                            em,
-                                        );
-                                        (!layers.is_empty()).then(|| Arc::<[_]>::from(layers))
-                                    });
+                                s.overlay.host(owner_key.as_str()).and_then(|owner_host| {
+                                    let em = owner_host
+                                        .style
+                                        .font_size
+                                        .as_deref()
+                                        .and_then(|v| {
+                                            super::css::length(
+                                                &super::resolve_vars_cow(v, &s.vars),
+                                                14.0,
+                                                14.0,
+                                                s.frame.viewport,
+                                            )
+                                        })
+                                        .filter(|n| *n > 0.0)
+                                        .unwrap_or(14.0);
+                                    let layers = super::super::theme_layout::text_shadows(
+                                        owner_host.style.text_shadow.as_deref(),
+                                        &s.vars,
+                                        s.frame.viewport,
+                                        em,
+                                    );
+                                    (!layers.is_empty()).then(|| Arc::<[_]>::from(layers))
+                                });
                             s.underlay
                                 .text_shadows
                                 .2
@@ -1524,8 +1519,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 });
                 let inks = |key: &str| {
                     s.overlay
-                        .hosts
-                        .get(key)
+                        .host(key)
                         .is_some_and(|h| h.style.fill.is_some() || h.style.color.is_some())
                 };
                 if node.tag == "svg"
@@ -1544,8 +1538,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                 && !claimed(&tree.nodes[p].key)
                 && !words_claimed(&tree.nodes[p].key)
                 && s.overlay
-                    .hosts
-                    .get(&node.key)
+                    .host(&node.key)
                     .is_some_and(|h| h.style.fill.is_some())
                 && let Some(b) = tree.nodes[p].rect
             {
@@ -1566,7 +1559,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     r
                 }
             });
-            let host_ref = s.overlay.hosts.get(&node.key);
+            let host_ref = s.overlay.host(&node.key);
             let border_info = host_ref.and_then(|h| {
                 if let Some(&cached) = s.underlay.border_info.2.get(&node.key) {
                     cached
@@ -1574,7 +1567,7 @@ pub(super) fn flush(ctx: &egui::Context) {
                     let hash = super::hash_host(h);
                     let computed = if let Some((sample, cached)) =
                         s.underlay.border_info.3.get(&hash)
-                        && s.overlay.hosts.get(sample.as_str()) == Some(h)
+                        && s.overlay.host(sample.as_str()) == Some(h)
                     {
                         *cached
                     } else {
@@ -1681,11 +1674,7 @@ pub(super) fn flush(ctx: &egui::Context) {
             let mut within = Vec::new();
             let mut up = node.parent.as_deref();
             while let Some(p) = up {
-                if s.overlay
-                    .hosts
-                    .get(p)
-                    .is_some_and(|h| h.style.opacity.is_some())
-                {
+                if s.overlay.host(p).is_some_and(|h| h.style.opacity.is_some()) {
                     within.push(p.to_string());
                 }
                 up = pos

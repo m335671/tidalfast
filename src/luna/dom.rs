@@ -595,6 +595,10 @@ pub struct DomOverlay {
     /// Each host's own `listens` already includes everything up the tree,
     /// window included.
     pub hosts: BTreeMap<String, HostOverride>,
+    /// Overrides a native mod gives every host whose key starts and ends so,
+    /// where [`Self::hosts`] has none of its own.
+    #[serde(skip)]
+    pub patterns: Vec<(String, String, HostOverride)>,
     pub injected: Vec<Injected>,
     pub fonts: Vec<FontSource>,
     /// Host key a plugin called `scrollIntoView` on, with a sequence number
@@ -651,7 +655,68 @@ pub struct DomOverlay {
     pub image_overrides: BTreeMap<String, String>,
 }
 
+impl DomOverlay {
+    /// The override of host `key`.
+    pub fn host(&self, key: &str) -> Option<&HostOverride> {
+        self.hosts.get(key).or_else(|| {
+            let fits = |(start, end, _): &&(String, String, HostOverride)| {
+                key.len() >= start.len() + end.len() && key.starts_with(start) && key.ends_with(end)
+            };
+            self.patterns
+                .iter()
+                .rev()
+                .find(fits)
+                .map(|(_, _, host)| host)
+        })
+    }
+
+    pub fn has_hosts(&self) -> bool {
+        !self.hosts.is_empty() || !self.patterns.is_empty()
+    }
+
+    /// This overlay, a plugin's or theme's, over `under`, a native mod's:
+    /// each property from here where it is set.
+    pub fn over(&self, under: &DomOverlay) -> DomOverlay {
+        let mut out = self.clone();
+        out.patterns.clone_from(&under.patterns);
+        for (name, value) in &under.vars {
+            out.vars
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        for (key, low) in &under.hosts {
+            let host = out.hosts.entry(key.clone()).or_default();
+            host.style = host.style.over(&low.style);
+            for (high, low) in [
+                (&mut host.before, &low.before),
+                (&mut host.after, &low.after),
+            ] {
+                *high = match (high.take(), low) {
+                    (Some(high), Some(low)) => Some(high.over(low)),
+                    (high, low) => high.or_else(|| low.clone()),
+                };
+            }
+        }
+        out
+    }
+}
+
 impl Style {
+    /// This style with what it leaves unset taken from `under`.
+    fn over(&self, under: &Style) -> Style {
+        let (Ok(serde_json::Value::Object(high)), Ok(mut merged)) =
+            (serde_json::to_value(self), serde_json::to_value(under))
+        else {
+            return self.clone();
+        };
+        for (name, value) in high {
+            if !value.is_null() {
+                merged[&name] = value;
+            }
+        }
+        serde_json::from_value(merged).unwrap_or_else(|_| self.clone())
+    }
+
     /// Whether the two styles lay a box out the same: only colours, opacity,
     /// shadows, transforms, filters and the like differ (a theme's hover
     /// colour, radiant-lyrics' player bar tint), which move no box.
@@ -797,12 +862,8 @@ impl DomOverlay {
             })
     }
 
-    pub fn host(&self, key: &str) -> Option<&HostOverride> {
-        self.hosts.get(key)
-    }
-
     pub fn hidden(&self, key: &str) -> bool {
-        self.hosts.get(key).is_some_and(HostOverride::hidden)
+        self.host(key).is_some_and(HostOverride::hidden)
     }
 
     /// Injected elements at `key` in `position`.
