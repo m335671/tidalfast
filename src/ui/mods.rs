@@ -35,7 +35,7 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Laid right to left.
-                    if theme::soft_button(ui, &palette, None, &reload, false).clicked() {
+                    if reload_button(ui, &palette, &reload) {
                         app.actions.push(Action::ReloadMods);
                     }
                     if theme::soft_button(ui, &palette, None, &open, false).clicked() {
@@ -129,6 +129,40 @@ pub(super) fn sections(app: &mut App, ui: &mut egui::Ui, needle: &str) -> bool {
         app.actions.push(Action::SettingsChanged);
     }
     any
+}
+
+/// How long the Reload button turns after a click, in seconds. Reloading takes
+/// no time to see.
+const RELOAD_TURN: f64 = 0.6;
+
+/// The Reload button, a turning ring in its place just after a click; whether
+/// it was clicked.
+fn reload_button(ui: &mut egui::Ui, palette: &theme::Palette, label: &str) -> bool {
+    let id = egui::Id::new("mods-reload");
+    let now = ui.input(|input| input.time);
+    let clicked: Option<(f64, egui::Vec2)> = ui.data(|data| data.get_temp(id));
+    if let Some((_, size)) = clicked.filter(|(at, _)| now - at < RELOAD_TURN) {
+        ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                ui.set_min_size(size);
+                let ring = egui::Rect::from_center_size(ui.max_rect().center(), [18.0; 2].into());
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ring));
+                theme::spinner(&mut ui, 18.0, palette.secondary).widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, false, label)
+                });
+            },
+        );
+        ui.ctx().request_repaint();
+        return false;
+    }
+    let button = theme::soft_button(ui, palette, None, label, false);
+    if button.clicked() {
+        ui.data_mut(|data| data.insert_temp(id, (now, button.rect.size())));
+        ui.ctx().request_repaint();
+    }
+    button.clicked()
 }
 
 /// The link a mod installs from.

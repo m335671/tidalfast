@@ -12980,7 +12980,10 @@ impl App {
                 self.apply_offline_mode();
                 self.apply_autostart();
             }
-            Action::ReloadMods => self.mods = crate::mods::scan(&self.dirs.mods_dir()),
+            Action::ReloadMods => {
+                self.mods = crate::mods::scan(&self.dirs.mods_dir());
+                self.toast(gettext(self.locale, "Mods reloaded"));
+            }
             Action::InstallMod(link) => {
                 self.mod_install.busy = true;
                 self.mod_install.error = None;
