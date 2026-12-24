@@ -6429,6 +6429,18 @@ pub fn quality_badge(quality: &str) -> Option<ThemedBadge> {
         return None;
     }
     let gradient = dom_anchors::shown_quality_gradient(quality);
+    if !with(|s| s.source.0) {
+        // TIDAL's own sheet hides the other two; Luna's overlay has it, a
+        // native mod's styles do not.
+        use dom_anchors::keys;
+        for layer in [
+            keys::QUALITY_GRADIENT_LOW,
+            keys::QUALITY_GRADIENT_HIGH,
+            keys::QUALITY_GRADIENT_MAX,
+        ] {
+            underlay::claim_key(layer);
+        }
+    }
     if let Some(hit) = theme_boxes(|b| b.badge.get(gradient).copied()) {
         return hit;
     }
@@ -23693,6 +23705,38 @@ mod tests {
         let result = web_font("https://example.invalid/offline-test-font.woff2");
         crate::http::set_offline_mode(false);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_mods_quality_badge_shows_one_layer_only() {
+        use dom_anchors::keys;
+        let mut overlay = DomOverlay {
+            version: 7,
+            ..DomOverlay::default()
+        };
+        for (key, fill) in [
+            (keys::QUALITY_GRADIENT_HIGH, "#073430"),
+            (keys::QUALITY_GRADIENT_MAX, "#ffd432"),
+        ] {
+            let mut host = HostOverride::default();
+            host.style.background_color = Some(fill.into());
+            overlay.hosts.insert(key.into(), host);
+        }
+        let mods = Arc::new(overlay);
+        let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        begin_frame(
+            &egui::Context::default(),
+            None,
+            Some(&mods),
+            window,
+            &Page::Home,
+        );
+        let badge = quality_badge("HI_RES_LOSSLESS").unwrap();
+        assert_eq!(badge.layer, Some(Color32::from_rgb(0xff, 0xd4, 0x32)));
+        assert!(
+            underlay::fill_claimed(keys::QUALITY_GRADIENT_HIGH),
+            "nothing else paints the lossless layer over it"
+        );
     }
 
     #[test]
