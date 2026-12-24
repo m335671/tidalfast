@@ -2722,6 +2722,21 @@ fn badge(app: &App, now: &NowPlaying) -> QualityBadge {
     actual.unwrap_or_else(|| expected_quality_badge(app.badge_quality(now)))
 }
 
+/// The quality of what plays, which TIDAL colours it by.
+pub(crate) fn playing_quality(app: &App) -> crate::tidal_engine::Quality {
+    app.now_playing()
+        .map_or_else(Default::default, |now| badge(app, &now).quality)
+}
+
+/// The colour of a song's title in a list: the playing one's by its quality.
+pub(crate) fn title_ink(app: &App, current: bool) -> egui::Color32 {
+    if current {
+        app.palette.playing(playing_quality(app))
+    } else {
+        app.palette.text
+    }
+}
+
 /// The quality of what plays, as a mod's styles know it.
 pub(crate) fn quality_state(app: &App, now: &NowPlaying) -> &'static str {
     use crate::tidal_engine::Quality;
