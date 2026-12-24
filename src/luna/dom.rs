@@ -595,10 +595,10 @@ pub struct DomOverlay {
     /// Each host's own `listens` already includes everything up the tree,
     /// window included.
     pub hosts: BTreeMap<String, HostOverride>,
-    /// Overrides a native mod gives every host whose key starts and ends so,
+    /// Overrides a native mod gives every host whose key fits ([`fits`]),
     /// where [`Self::hosts`] has none of its own.
     #[serde(skip)]
-    pub patterns: Vec<(String, String, HostOverride)>,
+    pub patterns: Vec<(String, HostOverride)>,
     pub injected: Vec<Injected>,
     pub fonts: Vec<FontSource>,
     /// Host key a plugin called `scrollIntoView` on, with a sequence number
@@ -655,18 +655,28 @@ pub struct DomOverlay {
     pub image_overrides: BTreeMap<String, String>,
 }
 
+/// Whether `key` fits `pattern`, where a `*` stands for any words but no `:`.
+fn fits(pattern: &str, key: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == key,
+        Some((start, rest)) => key.strip_prefix(start).is_some_and(|key| {
+            let words = key.split(':').next().unwrap_or_default();
+            words
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain([words.len()])
+                .any(|at| fits(rest, &key[at..]))
+        }),
+    }
+}
+
 impl DomOverlay {
     /// The override of host `key`.
     pub fn host(&self, key: &str) -> Option<&HostOverride> {
         self.hosts.get(key).or_else(|| {
-            let fits = |(start, end, _): &&(String, String, HostOverride)| {
-                key.len() >= start.len() + end.len() && key.starts_with(start) && key.ends_with(end)
-            };
-            self.patterns
-                .iter()
-                .rev()
-                .find(fits)
-                .map(|(_, _, host)| host)
+            let mut last_first = self.patterns.iter().rev();
+            let found = last_first.find(|(pattern, _)| fits(pattern, key));
+            found.map(|(_, host)| host)
         })
     }
 

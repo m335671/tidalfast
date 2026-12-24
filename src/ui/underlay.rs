@@ -1048,6 +1048,11 @@ pub(super) struct Underlay {
     seen: HashSet<String>,
     /// The elements as this pass drew them.
     pub(super) now: Option<Arc<HostTree>>,
+    /// The overlay, page and parts [`flush`] last found nothing to draw for,
+    /// with a native mod's styles.
+    idle: Option<(u64, Arc<HostTree>, Vec<(String, LayerId)>)>,
+    /// The parts of the pass at work, `None` when it rested.
+    last_parts: Option<Vec<(String, LayerId)>>,
     /// Each `::before` and `::after` as a box of its own, for the overlay
     /// they were made of: its key to its style, `None` for no box.
     pseudo: (u64, HashMap<String, Option<crate::luna::dom::Style>>),
@@ -1064,7 +1069,31 @@ pub(super) struct Underlay {
     painted: HashSet<String>,
 }
 
+/// Which parts painted themselves, and where.
+fn part_names(parts: &[(String, LayerId, usize)]) -> Vec<(String, LayerId)> {
+    parts
+        .iter()
+        .map(|(key, layer, _)| (key.clone(), *layer))
+        .collect()
+}
+
 impl Underlay {
+    fn is_idle(
+        &self,
+        version: u64,
+        tree: &Arc<HostTree>,
+        parts: &[(String, LayerId, usize)],
+    ) -> bool {
+        self.idle.as_ref().is_some_and(|(v, page, painted)| {
+            *v == version
+                && Arc::ptr_eq(page, tree)
+                && painted
+                    .iter()
+                    .map(|(key, layer)| (key, layer))
+                    .eq(parts.iter().map(|(key, layer, _)| (key, layer)))
+        })
+    }
+
     /// Carries overlay-keyed underlay caches (`pseudo`, `pseudo_hosts`,
     /// `border_info`, `text_shadows`) across differential overlay updates when
     /// root theme globals stayed unchanged, retaining only entries whose base
@@ -1187,6 +1216,15 @@ pub(super) fn flush(ctx: &egui::Context) {
     if !on() {
         return;
     }
+    // Nothing was drawn: nor will it be until the page or a style changes.
+    let rest = || {
+        with(|s| {
+            let page = s.underlay.now.clone().filter(|_| !s.source.0);
+            if let (Some(parts), Some(page)) = (s.underlay.last_parts.take(), page) {
+                s.underlay.idle = Some((s.overlay.version, page, parts));
+            }
+        });
+    };
     let boxes = with(|s| {
         let parts = std::mem::take(&mut s.underlay.parts);
         s.underlay.parts_seen.clear();
@@ -1197,6 +1235,12 @@ pub(super) fn flush(ctx: &egui::Context) {
             return None;
         }
         let tree = tree?;
+        // A native mod's styles are mostly drawn by the parts themselves:
+        // going through the page again to find so was most of a frame.
+        if s.underlay.is_idle(s.overlay.version, &tree, &parts) {
+            return None;
+        }
+        s.underlay.last_parts = Some(part_names(&parts));
         let pos: HashMap<&str, usize> = tree
             .nodes
             .iter()
@@ -1831,8 +1875,16 @@ pub(super) fn flush(ctx: &egui::Context) {
         shelf_clip,
     )) = boxes
     else {
+        rest();
         return;
     };
+    let only_boxes = movers.is_empty()
+        && filters.is_empty()
+        && inked.is_empty()
+        && text_shadows.is_empty()
+        && masks.is_empty()
+        && icons.is_empty()
+        && boxes.iter().all(|(_, _, gone)| gone.is_empty());
     // A moved element no part lays out: the theme's margin, border and
     // padding move what it holds, and its box is drawn round that.
     let movers: Vec<_> = movers
@@ -1870,6 +1922,10 @@ pub(super) fn flush(ctx: &egui::Context) {
         main_clip,
         &shelf_clip,
     );
+    if only_boxes && placed.is_empty() {
+        rest();
+        return;
+    }
     // The icons a theme colours and no part reads (batched per `LayerId` with
     // `YBands` so each layer is scanned once instead of once per icon).
     if !icons.is_empty() {

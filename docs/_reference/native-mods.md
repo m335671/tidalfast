@@ -72,7 +72,7 @@ Each has a `key`, a `label`, an optional `description` and a `type`:
 
 | Field | |
 | --- | --- |
-| `part` | One part's name or a list. A `*` stands for any words: `card-cover:*` is every card's cover |
+| `part` | One part's name or a list. A `*` stands for any words up to the next `:`, so `card-cover:*` is every card's cover but not what lies in it |
 | `when` | Optional, a condition or a list that must all hold: the `key` of a setting that is on, `key=2` for one at that value, or a state below. `!` in front means not |
 | `style` | CSS properties and their values, as text. `{key}` is that setting's value |
 | `before`, `after` | The same for the boxes under and over what the part holds |

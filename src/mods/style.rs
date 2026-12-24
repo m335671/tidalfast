@@ -51,7 +51,7 @@ type Declarations = BTreeMap<String, String>;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    /// The parts, by name; a `*` in one stands for any words.
+    /// The parts, by name; a `*` in one stands for any words but no `:`.
     part: Names,
     /// Settings that must be on (`key`) or at a value (`key=2`) and states of
     /// the app ([`STATES`]), all of them; a `!` in front turns one round.
@@ -269,11 +269,10 @@ fn overlay<'a>(
     for (part, look) in parts {
         let mut host: HostOverride = serde_json::from_value(look.into()).unwrap_or_default();
         host.glass = host.style.background_image.is_none();
-        match part.split_once('*') {
-            Some((start, end)) => out.patterns.push((start.into(), end.into(), host)),
-            None => {
-                out.hosts.insert(part.into(), host);
-            }
+        if part.contains('*') {
+            out.patterns.push((part.into(), host));
+        } else {
+            out.hosts.insert(part.into(), host);
         }
     }
     out
@@ -323,6 +322,7 @@ mod tests {
         assert!(first.host("sidebar").unwrap().style.hidden());
         assert!(first.host("card-cover:12").is_some());
         assert!(first.host("card:12").is_none());
+        assert!(first.host("card-cover:12:frame").is_none());
 
         settings.values = [("m".into(), [("wide".into(), 1.0)].into())].into();
         let wide = styles.overlay(&mods, &settings, vec!["@playing"]).unwrap();
