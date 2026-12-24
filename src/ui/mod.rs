@@ -64,6 +64,7 @@ pub mod settings;
 pub mod shadow_shader;
 pub mod sidebar;
 pub mod skeleton;
+mod soft_text;
 pub mod sticky;
 pub mod theme_gradient;
 pub mod theme_layout;

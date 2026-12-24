@@ -174,7 +174,7 @@ pub(super) fn shader_header(gl: &glow::Context) -> Option<&'static str> {
     }
 }
 
-const QUAD_VS: &str = r"
+pub(super) const QUAD_VS: &str = r"
 uniform vec4 u_quad;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
@@ -249,10 +249,10 @@ void main() {
 /// into it (attached once: re-attaching for every pass costs the driver a
 /// check each time).
 #[derive(Clone, Copy)]
-struct Target {
-    texture: glow::Texture,
-    fbo: glow::Framebuffer,
-    size: [i32; 2],
+pub(super) struct Target {
+    pub(super) texture: glow::Texture,
+    pub(super) fbo: glow::Framebuffer,
+    pub(super) size: [i32; 2],
 }
 
 struct Pass {
@@ -282,7 +282,7 @@ struct Composite {
 }
 
 /// The GPU objects for one GL context.
-struct Gpu {
+pub(super) struct Gpu {
     pass: Pass,
     composite: Composite,
     vao: glow::VertexArray,
@@ -365,7 +365,7 @@ pub(super) unsafe fn program(
 }
 
 impl Gpu {
-    unsafe fn new(gl: &glow::Context) -> Option<Self> {
+    pub(super) unsafe fn new(gl: &glow::Context) -> Option<Self> {
         let header = shader_header(gl)?;
         unsafe {
             let made = |fs| {
@@ -469,11 +469,46 @@ impl Gpu {
     }
 
     /// Level `i` (0 the copy, then each halving), at least `size`.
-    unsafe fn level(&mut self, gl: &glow::Context, i: usize, size: [i32; 2]) -> Option<Target> {
+    pub(super) unsafe fn level(
+        &mut self,
+        gl: &glow::Context,
+        i: usize,
+        size: [i32; 2],
+    ) -> Option<Target> {
         if self.levels.len() <= i {
             self.levels.resize_with(i + 1, || None);
         }
         unsafe { Self::grow(gl, &mut self.levels[i], size) }
+    }
+
+    /// Blurs the region `size` of `src`, which is level 0, as [`plan`] says:
+    /// where the result is, and its size there. Blending is off.
+    pub(super) unsafe fn gaussian(
+        &mut self,
+        gl: &glow::Context,
+        src: Target,
+        size: [i32; 2],
+        (halvings, sigma): (u32, f32),
+    ) -> Option<(Target, [i32; 2])> {
+        unsafe {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.use_program(Some(self.pass.program));
+            // Halve it while the blur is wide.
+            let (mut tex, mut at) = (src, size);
+            for i in 1..=halvings as usize {
+                let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
+                let dst = self.level(gl, i, next)?;
+                self.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
+                (tex, at) = (dst, next);
+            }
+            if sigma >= 0.3 {
+                let (weights, len) = gaussian_weights(sigma);
+                let mid = Self::grow(gl, &mut self.scratch, at)?;
+                self.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
+                self.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
+            }
+            Some((tex, at))
+        }
     }
 
     /// One pass from the region `src_size` of `src` into the region
@@ -539,7 +574,7 @@ fn gaussian(sigma: f32) -> Vec<f32> {
 /// standard deviation left for the Gaussian there, in that size's texels.
 /// Each halving is a 2x2 average, which blurs too: the variance it adds
 /// (a quarter of the texel spacing squared at each step) is taken off.
-fn plan(sigma: f32, size: [i32; 2]) -> (u32, f32) {
+pub(super) fn plan(sigma: f32, size: [i32; 2]) -> (u32, f32) {
     let mut halvings = 0;
     let mut scale = 1.0f32;
     while sigma / scale > SIGMA_AT_SIZE
@@ -693,25 +728,9 @@ unsafe fn draw(
             glow::COLOR_BUFFER_BIT,
             glow::NEAREST,
         );
-        gl.use_program(Some(gpu.pass.program));
-        // Halve it while the blur is wide.
-        let (mut tex, mut at) = (src, size);
-        for i in 1..=halvings as usize {
-            let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
-            let Some(dst) = gpu.level(gl, i, next) else {
-                return restore(gl);
-            };
-            gpu.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
-            (tex, at) = (dst, next);
-        }
-        if sigma >= 0.3 {
-            let (weights, len) = gaussian_weights(sigma);
-            let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
-                return restore(gl);
-            };
-            gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
-            gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
-        }
+        let Some((tex, at)) = gpu.gaussian(gl, src, size, (halvings, sigma)) else {
+            return restore(gl);
+        };
         // Into the window, inside the box's corners.
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.viewport(0, 0, screen_w, screen_h);
@@ -793,7 +812,7 @@ unsafe fn draw(
 }
 
 /// What egui_glow does not set again after a callback.
-unsafe fn restore(gl: &glow::Context) {
+pub(super) unsafe fn restore(gl: &glow::Context) {
     unsafe {
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.bind_vertex_array(None);

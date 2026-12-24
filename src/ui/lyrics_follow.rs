@@ -131,7 +131,7 @@ pub fn blur_share(
 }
 
 /// What a mod adds to a line: a blur of the words, and a glow behind them.
-/// Both spreads are a Gaussian's, in points.
+/// Both spreads are a Gaussian's, in points at the line's full size.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Softness {
     pub blur: f32,
@@ -151,31 +151,6 @@ impl Softness {
             glow_opacity: (0.45 * amount).min(1.0),
         }
     }
-}
-
-/// The most copies that make up a glow, and a blur.
-const GLOW_COPIES: f32 = 80.0;
-const BLUR_COPIES: f32 = 16.0;
-
-/// `text` spread by a Gaussian of `spread` points: up to `most` faint copies
-/// of it, placed as thickly as the Gaussian is high, which together are as
-/// opaque as `opacity`.
-fn spread_text(text: &TextShape, spread: f32, opacity: f32, most: f32) -> Vec<Shape> {
-    let opacity = opacity.clamp(0.0, 0.99);
-    // A copy fainter than this is lost to the screen's 256 steps.
-    let copies = (opacity * 255.0 / 2.0).min(most).floor();
-    // Laid over one another they hide 1 - (1 - each)^copies.
-    let each = 1.0 - (1.0 - opacity).powf(1.0 / copies.max(1.0));
-    (0..copies as usize)
-        .map(|i| {
-            let out = spread * (-2.0 * (1.0 - (i as f32 + 0.5) / copies).ln()).sqrt();
-            // The golden angle leaves no gap and no pattern.
-            let turn = Vec2::angled(i as f32 * 2.399_963);
-            let mut copy = text.clone().with_opacity_factor(each);
-            copy.pos += turn * out;
-            Shape::Text(copy)
-        })
-        .collect()
 }
 
 /// Draws `galley` at `rect` scaled by `style` around the middle of the
@@ -208,18 +183,20 @@ pub fn paint_line(
         ));
     }
     let painter = ui.painter();
-    painter.extend(spread_text(
+    let over = painter.opacity();
+    if let Some(glow) = super::soft_text::shape(
         &shape,
-        softness.glow,
-        softness.glow_opacity * opacity,
-        GLOW_COPIES,
-    ));
-    // Less than half a pixel does not show.
-    if softness.blur * ui.ctx().pixels_per_point() > 0.5 {
-        painter.extend(spread_text(&shape, softness.blur, opacity, BLUR_COPIES));
-    } else {
-        painter.add(shape);
+        softness.glow * style.scale,
+        softness.glow_opacity * opacity * over,
+    ) {
+        painter.add(glow);
     }
+    let blur = softness.blur * style.scale;
+    // Less than half a pixel does not show.
+    let blurred = (blur * ui.ctx().pixels_per_point() > 0.5)
+        .then(|| super::soft_text::shape(&shape, blur, opacity * over))
+        .flatten();
+    painter.add(blurred.unwrap_or(Shape::Text(shape)));
 }
 
 /// Radiant Lyrics' move to the next line: each line glides there on its own,
@@ -685,32 +662,6 @@ mod tests {
         frame(0.7, 2, 260.0);
         assert_eq!(frame(0.75, 2, 260.0), (260.0, [80.0; 2]));
         assert_eq!(frame(3.0, 2, 260.0), (260.0, [0.0; 2]));
-    }
-
-    #[test]
-    fn spread_text_is_as_opaque_as_asked_and_nothing_when_unseen() {
-        let ctx = Context::default();
-        let mut text = None;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            let galley =
-                ui.painter()
-                    .layout_no_wrap("a".into(), egui::FontId::default(), Color32::WHITE);
-            text = Some(TextShape::new(Pos2::ZERO, galley, Color32::WHITE));
-        });
-        output.textures_delta.clear();
-        let text = text.unwrap();
-        for opacity in [0.1, 0.4, 0.9] {
-            let shapes = spread_text(&text, 5.0, opacity, GLOW_COPIES);
-            let through: f32 = shapes
-                .iter()
-                .map(|shape| match shape {
-                    Shape::Text(copy) => 1.0 - copy.opacity_factor,
-                    _ => panic!("not text"),
-                })
-                .product();
-            assert!((1.0 - through - opacity).abs() < 0.001);
-        }
-        assert!(spread_text(&text, 5.0, 0.0, GLOW_COPIES).is_empty());
     }
 
     #[test]
