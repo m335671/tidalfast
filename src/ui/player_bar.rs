@@ -853,12 +853,8 @@ fn now_playing_block(
         Sense::click()
     };
     let cover_response = cover_shown.then(|| {
+        // The hand, as over anything clicked (`cursor`); a drag shows its own.
         ui.interact(cover_rect, egui::Id::new("now-playing-cover"), drag_sense)
-            .on_hover_cursor(if song.is_some() {
-                egui::CursorIcon::Grab
-            } else {
-                egui::CursorIcon::Default
-            })
     });
     // Hovering the cover offers to dock the art large at the sidebar's
     // bottom, the way TIDAL expands it. (#92)
