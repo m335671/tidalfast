@@ -8,7 +8,7 @@ use eframe::glow::{self, HasContext};
 use egui::{Pos2, Rect, Vec2};
 
 use super::backdrop::{ContextCache, program, shader_header};
-use crate::mods::Hook;
+use crate::mods::{Hook, SettingKind};
 
 /// The names after `u_` that [`PRELUDE`] and [`VERTEX`] take.
 pub const RESERVED: [&str; 10] = [
@@ -141,7 +141,10 @@ fn source(hook: &Hook) -> String {
     let settings: String = hook
         .uniforms
         .iter()
-        .map(|name| format!("uniform float {name};\n"))
+        .map(|(name, kind)| match kind {
+            SettingKind::Color => format!("uniform vec3 {name};\n"),
+            _ => format!("uniform float {name};\n"),
+        })
         .collect();
     format!(
         "{PRELUDE}{settings}#define main mod_main\n#line 1\n{}\n{EPILOGUE}",
@@ -225,8 +228,13 @@ unsafe fn draw(
         gl.uniform_1_f32(at("u_radius").as_ref(), radius);
         gl.uniform_1_f32(at("u_seed").as_ref(), frame.seed);
         gl.uniform_1_f32(at("u_time").as_ref(), frame.time);
-        for (name, value) in hook.uniforms.iter().zip(&frame.values) {
-            gl.uniform_1_f32(at(name).as_ref(), *value);
+        for ((name, kind), value) in hook.uniforms.iter().zip(&frame.values) {
+            if *kind == SettingKind::Color {
+                let [r, g, b] = crate::mods::rgb(*value).map(|part| f32::from(part) / 255.0);
+                gl.uniform_3_f32(at(name).as_ref(), r, g, b);
+            } else {
+                gl.uniform_1_f32(at(name).as_ref(), *value);
+            }
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.bind_vertex_array(None);

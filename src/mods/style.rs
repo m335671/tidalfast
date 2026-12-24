@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Found, Manifest, ModSetting, ModSettings};
+use super::{Found, Manifest, ModSetting, ModSettings, SettingKind};
 use crate::luna::dom::{DomOverlay, HostOverride, Style};
 use crate::theme::Icon;
 
@@ -132,9 +132,19 @@ fn condition(name: &str) -> (&str, Option<f32>) {
     }
 }
 
+/// A setting's value as a style writes it: a number, or a colour's red, green
+/// and blue for `rgb()` and `rgba()`.
+fn written(setting: &ModSetting, value: f32) -> String {
+    if setting.kind == SettingKind::Color {
+        let [r, g, b] = super::rgb(value);
+        return format!("{r}, {g}, {b}");
+    }
+    value.to_string()
+}
+
 /// `value` with each `{key}` replaced by what `read` gives, or the key it
 /// does not know.
-fn filled(value: &str, read: impl Fn(&str) -> Option<f32>) -> Result<String, String> {
+fn filled(value: &str, read: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some((before, after)) = rest.split_once('{') {
@@ -142,11 +152,7 @@ fn filled(value: &str, read: impl Fn(&str) -> Option<f32>) -> Result<String, Str
             .split_once('}')
             .ok_or_else(|| "a { without its }".to_owned())?;
         out.push_str(before);
-        out.push_str(
-            &read(key)
-                .ok_or_else(|| format!("no setting {key:?}"))?
-                .to_string(),
-        );
+        out.push_str(&read(key).ok_or_else(|| format!("no setting {key:?}"))?);
         rest = after;
     }
     out.push_str(rest);
@@ -200,7 +206,7 @@ pub(super) fn check(manifest: &Manifest) -> Result<(), String> {
     }
     let setting = |key: &str| {
         let found = manifest.settings.iter().find(|s| s.key == key);
-        found.map(|s| s.default)
+        found.map(|s| written(s, s.default))
     };
     let value = |name: &str, value: &str| {
         filled(value, setting)
@@ -428,7 +434,7 @@ fn overlay<'a>(
     for (id, manifest) in mods {
         let read = |key: &str| {
             let setting: Option<&ModSetting> = manifest.settings.iter().find(|s| s.key == key);
-            setting.map(|setting| settings.value(id, setting))
+            setting.map(|setting| written(setting, settings.value(id, setting)))
         };
         let on = |name: &str| is_on(id, manifest, settings, states, name);
         for (name, value) in &manifest.vars {
@@ -544,6 +550,29 @@ mod tests {
         assert!(wide.host("sidebar").is_none());
         let paused = styles.overlay(&mods, &settings, vec![], |_| None).unwrap();
         assert!(paused.hosts["footer-player"].before.is_none());
+    }
+
+    #[test]
+    fn a_colour_setting_is_written_for_rgba() {
+        let mods = found(
+            r##"{"api": 1, "name": "x",
+            "settings": [{"key": "tint", "label": "l", "type": "color", "default": "#0f3460"}],
+            "styles": [{"part": "footer-player",
+              "style": {"background-color": "rgba({tint}, 50%)"}},
+              {"part": "sidebar", "when": "!tint", "style": {"opacity": "0"}}]}"##,
+        )
+        .unwrap();
+        let mut settings = ModSettings::default();
+        settings.enabled.insert("m".into());
+        let mut styles = Styles::default();
+        let mut look = |settings: &ModSettings| {
+            let all = styles.overlay(&mods, settings, vec![], |_| None).unwrap();
+            let bar = all.hosts["footer-player"].style.background_color.clone();
+            (bar.unwrap(), all.hosts.contains_key("sidebar"))
+        };
+        assert_eq!(look(&settings), ("rgba(15, 52, 96, 50%)".into(), false));
+        settings.values = [("m".into(), [("tint".into(), 0.0)].into())].into();
+        assert_eq!(look(&settings), ("rgba(0, 0, 0, 50%)".into(), true));
     }
 
     #[test]

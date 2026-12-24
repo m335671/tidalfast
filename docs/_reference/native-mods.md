@@ -58,6 +58,7 @@ Each has a `key`, a `label`, an optional `description` and a `type`:
 | `slider` (when left out) | A number from `min` to `max`, starting at `default` |
 | `switch` | 0 or 1. `default` is `true` or `false` (`false` when left out) |
 | `choice` | The place of the one chosen in `options`, from 0. `default` is such a place |
+| `color` | A colour, picked or typed. `default` is `#rrggbb` (black when left out), and `options` a list of such colours offered first |
 
 ## Styles
 
@@ -74,8 +75,8 @@ Each has a `key`, a `label`, an optional `description` and a `type`:
 | Field | |
 | --- | --- |
 | `part` | One part's name or a list. A `*` stands for any words up to the next `:`, so `card-cover:*` is every card's cover but not what lies in it |
-| `when` | Optional, a condition or a list that must all hold: the `key` of a setting that is on, `key=2` for one at that value, or a state below. `!` in front means not |
-| `style` | CSS properties and their values, as text. `{key}` is that setting's value |
+| `when` | Optional, a condition or a list that must all hold: the `key` of a setting that is on (a colour is, unless black), `key=2` for one at that value, or a state below. `!` in front means not |
+| `style` | CSS properties and their values, as text. `{key}` is that setting's value. A colour's is its red, green and blue, for `rgb({key})` or `rgba({key}, 50%)` |
 | `before`, `after` | The same for the boxes under and over what the part holds |
 
 To find a part's name, turn on **Settings > Mods > Show the names of parts** and
@@ -131,7 +132,7 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 | `u_mix` | 0 to 1 over a change of cover, at a steady pace |
 | `u_time` | Seconds of play. Slows to a stop on pause, and stands still with reduced motion |
 | `u_size` | The view's size in pixels |
-| `u_<key>` | Each setting |
+| `u_<key>` | Each setting: a `float`, or a `vec3` from 0 to 1 for a colour |
 | `mod_uv()` | This pixel in the view, `0,0` at the top left and `1,1` at the bottom right |
 
 With `everywhere`, the same backdrop also lies behind the pages, the sidebar and

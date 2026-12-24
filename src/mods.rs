@@ -80,9 +80,27 @@ pub enum SettingKind {
     Switch,
     /// The place in `options`, from 0.
     Choice,
+    /// `0xRRGGBB`, which an `f32` holds exactly. `options` are colours to
+    /// pick from.
+    Color,
 }
 
-/// A setting, handed to the mod's shaders as `u_<key>`.
+/// The largest [`SettingKind::Color`]: white.
+const WHITE: f32 = 0xff_ffff as f32;
+
+/// The red, green and blue of a [`SettingKind::Color`]'s value.
+pub fn rgb(value: f32) -> [u8; 3] {
+    let [_, r, g, b] = (value as u32).to_be_bytes();
+    [r, g, b]
+}
+
+/// The value of a [`SettingKind::Color`].
+pub fn from_rgb([r, g, b]: [u8; 3]) -> f32 {
+    u32::from_be_bytes([0, r, g, b]) as f32
+}
+
+/// A setting, handed to the mod's shaders as `u_<key>`: a `float`, or a
+/// `vec3` for a colour.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ModSetting {
     pub key: String,
@@ -95,7 +113,7 @@ pub struct ModSetting {
     pub min: f32,
     #[serde(default = "one")]
     pub max: f32,
-    #[serde(default, deserialize_with = "number_or_bool")]
+    #[serde(default, deserialize_with = "default_value")]
     pub default: f32,
     #[serde(default)]
     pub options: Vec<String>,
@@ -105,16 +123,21 @@ fn one() -> f32 {
     1.0
 }
 
-fn number_or_bool<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+/// A number, `true` or `false`, or a colour.
+fn default_value<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Either {
         Bool(bool),
         Number(f32),
+        Color(String),
     }
     Ok(match Either::deserialize(from)? {
         Either::Bool(on) => f32::from(u8::from(on)),
         Either::Number(number) => number,
+        Either::Color(text) => crate::activity::parse_color(&text)
+            .map(from_rgb)
+            .ok_or_else(|| serde::de::Error::custom(format!("{text:?} is not a #rrggbb colour")))?,
     })
 }
 
@@ -228,8 +251,9 @@ pub struct Hook {
     pub shade: bool,
     /// Draw it behind every page, not only the now-playing view.
     pub everywhere: bool,
-    /// Every `u_` name of the mod's settings, in the manifest's order.
-    pub uniforms: Vec<String>,
+    /// Every `u_` name of the mod's settings and its kind, in the manifest's
+    /// order.
+    pub uniforms: Vec<(String, SettingKind)>,
 }
 
 #[derive(Debug)]
@@ -252,7 +276,7 @@ impl Hook {
             Amount::Setting(key) => self
                 .uniforms
                 .iter()
-                .position(|name| name.strip_prefix("u_") == Some(key))
+                .position(|(name, _)| name.strip_prefix("u_") == Some(key))
                 .and_then(|at| values.get(at).copied()),
         }
     }
@@ -298,8 +322,12 @@ fn load(dir: &Path) -> Result<Mod, String> {
     let mut manifest: Manifest =
         serde_json::from_str(&read(dir, "mod.json")?).map_err(|e| format!("mod.json: {e}"))?;
     for setting in &mut manifest.settings {
-        if setting.kind == SettingKind::Choice {
-            setting.max = setting.options.len().saturating_sub(1) as f32;
+        match setting.kind {
+            SettingKind::Choice => {
+                setting.max = setting.options.len().saturating_sub(1) as f32;
+            }
+            SettingKind::Color => (setting.min, setting.max) = (0.0, WHITE),
+            SettingKind::Slider | SettingKind::Switch => {}
         }
     }
     check(&manifest)?;
@@ -319,7 +347,7 @@ fn load(dir: &Path) -> Result<Mod, String> {
             uniforms: manifest
                 .settings
                 .iter()
-                .map(|setting| format!("u_{}", setting.key))
+                .map(|setting| (format!("u_{}", setting.key), setting.kind))
                 .collect(),
         })))
     };
@@ -390,6 +418,14 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             && (setting.min..=setting.max).contains(&setting.default))
         {
             return Err(format!("mod.json: setting {key:?} has no valid range"));
+        }
+        let not_color = |text: &&String| crate::activity::parse_color(text).is_none();
+        if setting.kind == SettingKind::Color
+            && let Some(text) = setting.options.iter().find(not_color)
+        {
+            return Err(format!(
+                "mod.json: setting {key:?}: {text:?} is not a #rrggbb colour"
+            ));
         }
     }
     style::check(manifest)?;
@@ -653,6 +689,16 @@ mod tests {
                 setting("a", r#""min": 1, "max": 0, "default": 0"#),
                 "no valid range",
             ),
+            (
+                "color",
+                setting("a", r#""type": "color", "default": "red""#),
+                "not a #rrggbb colour",
+            ),
+            (
+                "palette",
+                setting("a", r##""type": "color", "options": ["#fff", "red"]"##),
+                "not a #rrggbb colour",
+            ),
         ] {
             write(&root, id, &manifest);
             let mods = scan(&root);
@@ -665,6 +711,13 @@ mod tests {
                 .iter()
                 .any(|m| m.id == "good" && m.found.is_ok())
         );
+    }
+
+    #[test]
+    fn a_colour_is_kept_exactly_as_a_number() {
+        for color in [[0, 0, 0], [255, 255, 255], [255, 255, 254], [1, 2, 3]] {
+            assert_eq!(rgb(from_rgb(color)), color);
+        }
     }
 
     #[test]

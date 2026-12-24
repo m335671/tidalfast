@@ -330,7 +330,8 @@
             "enum": [
               "slider",
               "switch",
-              "choice"
+              "choice",
+              "color"
             ]
           },
           "min": {
@@ -342,7 +343,8 @@
           "default": {
             "type": [
               "number",
-              "boolean"
+              "boolean",
+              "string"
             ]
           },
           "options": {
@@ -350,7 +352,7 @@
             "items": {
               "type": "string"
             },
-            "minItems": 2
+            "minItems": 1
           }
         }
       }
