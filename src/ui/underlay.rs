@@ -1050,9 +1050,9 @@ pub(super) struct Underlay {
     pub(super) now: Option<Arc<HostTree>>,
     /// The overlay, page and parts [`flush`] last found nothing to draw for,
     /// with a native mod's styles.
-    idle: Option<(u64, Arc<HostTree>, Vec<(String, LayerId)>)>,
+    idle: Option<(u64, Arc<HostTree>, PartNames)>,
     /// The parts of the pass at work, `None` when it rested.
-    last_parts: Option<Vec<(String, LayerId)>>,
+    last_parts: Option<PartNames>,
     /// Each `::before` and `::after` as a box of its own, for the overlay
     /// they were made of: its key to its style, `None` for no box.
     pseudo: (u64, HashMap<String, Option<crate::luna::dom::Style>>),
@@ -1069,8 +1069,10 @@ pub(super) struct Underlay {
     painted: HashSet<String>,
 }
 
-/// Which parts painted themselves, and where.
-fn part_names(parts: &[(String, LayerId, usize)]) -> Vec<(String, LayerId)> {
+/// The parts that painted themselves, and the layer of each.
+type PartNames = Vec<(String, LayerId)>;
+
+fn part_names(parts: &[(String, LayerId, usize)]) -> PartNames {
     parts
         .iter()
         .map(|(key, layer, _)| (key.clone(), *layer))
