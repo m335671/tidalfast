@@ -287,6 +287,8 @@ struct State {
     /// overlay as it was (its rules say `20vh` at any size), so the size is
     /// part of what these are kept for.
     theme_boxes: Option<(u64, [f32; 2], ThemeBoxes)>,
+    /// The page those and the box layers were made on.
+    boxes_page: String,
     /// The shell geometry a theme sets, for this overlay version and window
     /// size (`None` inside when the theme sets none).
     layout: Option<LayoutCache>,
@@ -715,6 +717,16 @@ pub fn begin_frame(
     with(|s| {
         s.host_motion.begin(ctx);
         s.underlay.begin_frame();
+        let path = tidal_path(page);
+        if s.boxes_page != path {
+            // Each row ever shown has its own there: under styles that never
+            // change, a long session would keep them all.
+            s.theme_boxes = None;
+            s.box_layers = None;
+            s.moving_layers.clear();
+            s.boxes_page.clone_from(&path);
+        }
+        s.frame.path = path;
         if s.luna.is_none() {
             s.luna = luna.cloned();
         }
@@ -812,7 +824,6 @@ pub fn begin_frame(
             });
         }
         s.fullscreen = Some(fullscreen);
-        s.frame.path = tidal_path(page);
         s.frame.page = Some(page_root(page));
         s.nav_rows.clear();
     });
@@ -22649,5 +22660,33 @@ mod tests {
         let result = web_font("https://example.invalid/offline-test-font.woff2");
         crate::http::set_offline_mode(false);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn styles_that_never_change_keep_the_rows_of_one_page_only() {
+        let overlay = DomOverlay {
+            version: 7,
+            patterns: vec![("thumb:*".into(), HostOverride::default())],
+            ..DomOverlay::default()
+        };
+        let mods = Arc::new(overlay);
+        let ctx = egui::Context::default();
+        let kept = |id: &str| {
+            let page = Page::Playlist(id.into());
+            let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            begin_frame(&ctx, None, Some(&mods), window, &page);
+            for row in 0..20 {
+                row_text(id, row, Color32::BLACK);
+                let _ = anchor_look(&format!("thumb:{id}:{row}"));
+            }
+            with(|s| {
+                let boxes = &s.theme_boxes.as_ref().unwrap().2;
+                (boxes.row_text.len(), boxes.looks.len())
+            })
+        };
+        let first = kept("a");
+        assert!(first.0 == 1 && first.1 >= 20, "{first:?}");
+        assert_eq!(kept("a"), first, "kept while the page stays");
+        assert_eq!(kept("b"), first, "not added to the page before");
     }
 }
