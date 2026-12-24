@@ -170,33 +170,37 @@ pub fn paint_line(
         rect.center().y,
     );
     let opacity = (style.opacity * extra).clamp(0.0, 1.0);
-    let mut shape = TextShape::new(
+    let scale = style.scale;
+    let shape = TextShape::new(
         crate::bidi::galley_pos(rect, &galley),
         galley,
         Color32::WHITE,
     )
     .with_opacity_factor(opacity);
-    if style.scale != 1.0 {
-        shape.transform(egui::emath::TSTransform::new(
-            origin.to_vec2() * (1.0 - style.scale),
-            style.scale,
-        ));
-    }
+    let mut place = shape.clone();
+    place.pos = origin + (shape.pos - origin) * scale;
     let painter = ui.painter();
-    let over = painter.opacity();
-    if let Some(glow) = super::soft_text::shape(
-        &shape,
-        softness.glow * style.scale,
-        softness.glow_opacity * opacity * over,
-    ) {
+    let over = opacity * painter.opacity();
+    let soft = |spread: f32, opacity: f32| super::soft_text::shape(&place, scale, spread, opacity);
+    if let Some(glow) = soft(softness.glow * scale, softness.glow_opacity * over) {
         painter.add(glow);
     }
-    let blur = softness.blur * style.scale;
+    let blur = softness.blur * scale;
     // Less than half a pixel does not show.
-    let blurred = (blur * ui.ctx().pixels_per_point() > 0.5)
-        .then(|| super::soft_text::shape(&shape, blur, opacity * over))
-        .flatten();
-    painter.add(blurred.unwrap_or(Shape::Text(shape)));
+    if blur * ui.ctx().pixels_per_point() > 0.5
+        && let Some(blurred) = soft(blur, over)
+    {
+        painter.add(blurred);
+        return;
+    }
+    let mut shape = Shape::Text(shape);
+    if scale != 1.0 {
+        shape.transform(egui::emath::TSTransform::new(
+            origin.to_vec2() * (1.0 - scale),
+            scale,
+        ));
+    }
+    painter.add(shape);
 }
 
 /// Radiant Lyrics' move to the next line: each line glides there on its own,
