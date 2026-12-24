@@ -15556,6 +15556,13 @@ mod tests {
                 "popup at y={y}"
             );
         }
+        app.show_update = false;
+        app.update = None;
+        assert_eq!(
+            cursor_at(&mut app, &ctx, egui::pos2(44.0, 756.0)),
+            egui::CursorIcon::PointingHand,
+            "the player bar's cover, which opens the now-playing view"
+        );
     }
 
     /// A narrow window takes width from the side panels before the top bar
