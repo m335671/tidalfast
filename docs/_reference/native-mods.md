@@ -92,7 +92,8 @@ The states are `@playing`, `@now-playing` (the view is open), `@light` (the ligh
 look), and the quality this computer plays: `@quality-low`, `@quality-high`,
 `@quality-lossless`, `@quality-max`. `@hover:` and a part's name, such as
 `@hover:footer-player`, is the pointer being over that part. A `transition` is
-written as in CSS: `opacity 0.4s ease-in-out`.
+written as in CSS: `opacity 0.4s ease-in-out`. It moves colours and `opacity`, and
+the `height` of `scrubber-bar`.
 
 Later styles win over earlier ones, and a TidaLuna theme wins over a mod. Several
 mods can style the app at once. A property Tidalfast does not know is refused with its name; one it

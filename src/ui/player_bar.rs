@@ -1916,7 +1916,10 @@ fn transport(
             )
         })
         .flatten()
-        .map(|(rect, _)| rect);
+        .map(|(mut rect, _)| {
+            rect.set_height(plugin_dom::moved_height(keys::SCRUBBER_BAR, rect.height()));
+            rect
+        });
     let bar_thickness = css_bar
         .map(|r| r.height())
         .or(bar_css_h)

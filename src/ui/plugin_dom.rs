@@ -9026,6 +9026,13 @@ pub fn opacity(key: &str) -> Option<f32> {
     host_moved(key, "opacity", value, spec, |m| &mut m.numbers)
 }
 
+/// The anchor's `height`, `value` as the cascade gives it, on its way there by
+/// the anchor's transition for it.
+pub fn moved_height(key: &str, value: f32) -> f32 {
+    let spec = host(key, |h, _| moving(&h.style, "height"));
+    host_moved(key, "height", Some(value), spec, |m| &mut m.numbers).unwrap_or(value)
+}
+
 /// [`opacity`] when a native mod sets it, for the whole part.
 pub fn mod_opacity(key: &str) -> Option<f32> {
     if !on() || over_tidal() {
