@@ -1300,15 +1300,17 @@ pub fn menu_frame(palette: &Palette) -> egui::Frame {
     // A theme's box beyond one colour (gradients, borders, a `::before`
     // fill): the frame is marked, and the box laid into it at the frame's
     // end, over the menu's colour.
-    if super::plugin_dom::menu_box_looks().is_some() {
+    if let Some([outer, menu]) = super::plugin_dom::menu_box_looks() {
         super::plugin_dom::note_menu_fill(frame.fill);
         let frame = frame
             .fill(super::plugin_dom::MENU_BOX_MARK)
             .stroke(egui::Stroke::NONE);
         // egui's frame shadow lies under the whole box too: under a menu
-        // the theme makes see-through it darkens the page seen through
-        // it. The theme's own shadow is laid outside the box with it.
-        return if super::plugin_dom::menu_see_through() {
+        // the theme makes see-through or gives its own outer shadow, drop
+        // egui's default black shadow so the theme's shadow is not doubled.
+        let custom_shadow = outer.as_ref().is_some_and(|l| l.has_outer_shadow())
+            || menu.as_ref().is_some_and(|l| l.has_outer_shadow());
+        return if super::plugin_dom::menu_see_through() || custom_shadow {
             frame.shadow(egui::epaint::Shadow::NONE)
         } else {
             frame
@@ -2835,8 +2837,8 @@ fn drag_label(locale: Locale, track: &DragTrack) -> String {
 /// by its cards in two shelves (a favourite artist is also on a later
 /// shelf): the second card's popup then shuts the menu the first just
 /// opened. Call once per card and pass, in the same order every frame.
-pub fn menu_id(ui: &Ui, salt: &str, key: &str) -> egui::Id {
-    let base = ui.make_persistent_id((salt, key));
+pub fn menu_id(ui: &Ui, id_key: &str, key: &str) -> egui::Id {
+    let base = ui.make_persistent_id((id_key, key));
     let pass = ui.ctx().cumulative_pass_nr();
     let nth = ui.ctx().data_mut(|data| {
         let seen = data.get_temp_mut_or_insert_with(base.with("seen"), || (pass, 0_u32));
@@ -4229,30 +4231,113 @@ fn tidal_row_cells(
             }),
             None => std::borrow::Cow::Borrowed(raw_title),
         };
-        // A plugin hid the title's text (`display: none`): the badges stay.
+        // A plugin hid the title's text: `display: none` collapses its room
+        // (badges shift left), while `visibility: hidden` keeps its room and
+        // paints nothing so trailing badges stay in place.
         let mut title_words = None;
-        let title_hidden = list.is_some_and(|l| {
+        let title_shown = list.map_or(super::plugin_dom::Shown::Drawn, |l| {
             super::plugin_dom::with_row_cell_key(
                 l,
                 row.index,
                 "title-text",
-                super::plugin_dom::hidden,
+                super::plugin_dom::shown,
             )
         });
-        if !title_hidden {
-            let right = list.map_or(0.0, |l| {
-                let font = text_font.clone();
-                super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |key| {
-                    super::plugin_dom::paint_words_box(&mut child, key, &title, font, color)
-                })
-            });
-            title_words =
-                Some(theme::text(&mut child, title.as_ref(), text_font.clone(), color).rect);
-            if right > 0.0 {
-                child.add_space(right);
+        let PlayableItem::Track(track) = row.item;
+        let spacing = child.spacing().item_spacing.x;
+        // Reserve horizontal room for trailing badges (explicit/AI/upload/offline
+        // and injected inline plugin badges) so long titles ellipsize cleanly
+        // instead of pushing trailing badges past `title_rect.right()`.
+        let mut trailing_w = 0.0_f32;
+        if track.explicit {
+            trailing_w += 16.0 + spacing;
+        }
+        if track.ai {
+            trailing_w += 22.0 + spacing;
+        }
+        if track.upload {
+            trailing_w += 16.0 + spacing;
+        }
+        if app.downloads.is_kept(row.item.uri())
+            || app.downloads.pending.contains_key(row.item.uri())
+        {
+            trailing_w += 16.0 + spacing;
+        }
+        if let Some(l) = list
+            && super::plugin_dom::has_injected()
+            && let Some(overlay) = super::plugin_dom::overlay()
+        {
+            use crate::luna::dom::Position;
+            for (part, pos) in [
+                ("title-text", Position::After),
+                ("title-wrap", Position::Append),
+                ("title", Position::Append),
+            ] {
+                let w = super::plugin_dom::with_row_cell_key(l, row.index, part, |k| {
+                    super::plugin_slots::inline_width_in(ui.ctx(), &overlay, k, pos)
+                });
+                if w > 0.5 {
+                    trailing_w += w + spacing;
+                }
             }
         }
-        let PlayableItem::Track(track) = row.item;
+        if title_shown != super::plugin_dom::Shown::Gone {
+            let layout_title = |child: &mut egui::Ui| {
+                let right = list.map_or(0.0, |l| {
+                    let font = text_font.clone();
+                    super::plugin_dom::with_row_cell_key(l, row.index, "title-text", |key| {
+                        super::plugin_dom::paint_words_box(child, key, &title, font, color)
+                    })
+                });
+                let title_cap = (child.available_width() - trailing_w - right).max(36.0);
+                let title_rect_drawn = if trailing_w > 0.0 && title_cap < child.available_width() {
+                    if crate::bidi::is_rtl(title.as_ref()) {
+                        let galley = crate::bidi::layout(
+                            child.painter(),
+                            title.as_ref(),
+                            text_font.clone(),
+                            color,
+                            title_cap,
+                            1,
+                            Some(crate::bidi::ELLIPSIS),
+                        );
+                        child.add(egui::Label::new(galley).selectable(false)).rect
+                    } else {
+                        let galley = child.painter().layout_no_wrap(
+                            title.as_ref().to_owned(),
+                            text_font.clone(),
+                            color,
+                        );
+                        if galley.size().x <= title_cap {
+                            child.add(egui::Label::new(galley).selectable(false)).rect
+                        } else {
+                            child
+                                .allocate_ui_with_layout(
+                                    vec2(title_cap, title_rect.height()),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| theme::text(ui, title.as_ref(), text_font.clone(), color),
+                                )
+                                .inner
+                                .rect
+                        }
+                    }
+                } else {
+                    theme::text(child, title.as_ref(), text_font.clone(), color).rect
+                };
+                if right > 0.0 {
+                    child.add_space(right);
+                }
+                title_rect_drawn
+            };
+            let title_rect_drawn = if title_shown == super::plugin_dom::Shown::Invisible {
+                child
+                    .scope_builder(egui::UiBuilder::new().invisible(), layout_title)
+                    .inner
+            } else {
+                layout_title(&mut child)
+            };
+            title_words = Some(title_rect_drawn);
+        }
         let explicit = track.explicit.then(|| match list {
             Some(l) => super::plugin_dom::with_row_cell_key(l, row.index, "explicit", |k| {
                 explicit_badge_key(&mut child, &palette, Some(k))
@@ -7305,11 +7390,11 @@ pub fn chips<T: PartialEq + Copy>(
 pub fn underline_tabs(
     ui: &mut Ui,
     palette: &Palette,
-    salt: &str,
+    id_key: &str,
     labels: &[String],
     active: usize,
 ) -> Option<usize> {
-    underline_tabs_named(ui, palette, salt, labels, active, &[])
+    underline_tabs_named(ui, palette, id_key, labels, active, &[])
 }
 
 /// [`underline_tabs`] whose tabs are Home's vibe tabs, `names[i]` (TIDAL's
@@ -7320,7 +7405,7 @@ pub fn underline_tabs(
 pub fn underline_tabs_named(
     ui: &mut Ui,
     palette: &Palette,
-    salt: &str,
+    id_key: &str,
     labels: &[String],
     active: usize,
     names: &[&str],
@@ -7336,7 +7421,7 @@ pub fn underline_tabs_named(
     let mut clicked = None;
     // A narrow window can leave the tabs wider than the row: the wheel moves
     // them sideways (the selected one is brought into view when it changes).
-    let strip_id = ui.id().with((salt, "strip"));
+    let strip_id = ui.id().with((id_key, "strip"));
     let seen_id = strip_id.with("seen");
     let seen = ui.data(|data| data.get_temp::<usize>(seen_id));
     ui.data_mut(|data| data.insert_temp(seen_id, active));
@@ -7389,7 +7474,7 @@ pub fn underline_tabs_named(
                             continue;
                         }
                         let response =
-                            ui.interact(hit, ui.id().with((salt, index)), Sense::click());
+                            ui.interact(hit, ui.id().with((id_key, index)), Sense::click());
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::Button,
@@ -8224,7 +8309,7 @@ pub fn labeled_field(
     label: &str,
     value: &mut String,
     hint: &str,
-    password: bool,
+    masked: bool,
 ) -> egui::Response {
     let response = ui
         .vertical(|ui| {
@@ -8241,7 +8326,7 @@ pub fn labeled_field(
                         egui::TextEdit::singleline(value)
                             .hint_text(egui::RichText::new(hint).color(palette.dim))
                             .font(theme::regular(14.0))
-                            .password(password)
+                            .password(masked)
                             .frame(egui::Frame::NONE)
                             .desired_width(ui.available_width()),
                     )

@@ -215,16 +215,6 @@ impl LikedSongs {
         self.changes.get(uri).map(|change| change.saved)
     }
 
-    /// The songs as TIDAL listed them. One liked or unliked here since is
-    /// left out: its row may be a copy made here.
-    pub fn tidal_tracks(&self) -> impl Iterator<Item = &Track> {
-        self.server
-            .items
-            .iter()
-            .map(|item| &item.track)
-            .filter(|track| !self.changes.contains_key(&track.uri))
-    }
-
     pub fn update_track(&mut self, track: &Track) -> bool {
         if let Some(change) = self.changes.get_mut(&track.uri) {
             self.synced = None;
@@ -243,6 +233,16 @@ impl LikedSongs {
             .iter()
             .map(|(uri, change)| (uri.clone(), change.saved))
             .collect()
+    }
+
+    /// Tracks TIDAL itself returned for the listener's favourite tracks,
+    /// excluding any track with a pending local change.
+    pub fn tidal_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.server
+            .items
+            .iter()
+            .filter(|saved| !self.changes.contains_key(&saved.track.uri))
+            .map(|saved| &saved.track)
     }
 
     /// Demo fixtures and already loaded UI data can seed the same model.
@@ -686,5 +686,20 @@ mod tests {
         let mut broken = cache;
         broken.next_offset = Some(75);
         assert!(!broken.valid_for("alice"));
+    }
+
+    #[test]
+    fn tidal_tracks_returns_server_items_and_excludes_pending_changes() {
+        let mut songs = loaded(3, 3);
+        let kept_uri = item(0).track.uri.clone();
+        let changed_uri = item(1).track.uri.clone();
+        songs.change(changed_uri.clone(), false, item(1).track);
+        songs.change("tidal:track:local-only".into(), true, item(99).track);
+
+        let uris: Vec<&str> = songs.tidal_tracks().map(|t| t.uri.as_str()).collect();
+        assert!(uris.contains(&kept_uri.as_str()));
+        assert!(!uris.contains(&changed_uri.as_str()));
+        assert!(!uris.contains(&"tidal:track:local-only"));
+        assert_eq!(uris.len(), 2);
     }
 }

@@ -58,6 +58,7 @@
               wayland
               libGL
               libx11
+              libxcb
               libxcursor
               libxi
               libxrandr
@@ -72,6 +73,7 @@
                 wayland
                 libGL
                 libx11
+                libxcb
                 libxcursor
                 libxi
                 libxrandr
@@ -99,6 +101,7 @@
                   wayland
                   libGL
                   libx11
+                  libxcb
                   libxcursor
                   libxi
                   libxrandr
@@ -116,7 +119,7 @@
                 pname = "tidalfast";
                 version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
                 src = self;
-                hash = "sha256-bJ2k6dKVjS30i0djzeEU3i9me00+Nxjb+STl+bLgLH8=";
+                hash = "sha256-JxDFQeHXX6iSB9hHvvRtriXD0QqEItkSxx5+bW4hl4E=";
               };
               nativeBuildInputs =
                 with pkgs;
@@ -199,6 +202,15 @@
           tidalfast-app = tidalfast;
         }
       );
+
+      apps = forAllSystems (pkgs: {
+        tidalfast = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.tidalfast}/bin/tidalfast";
+          meta.description = "Fast native TIDAL client with local playback";
+        };
+        default = self.apps.${pkgs.stdenv.hostPlatform.system}.tidalfast;
+      });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };

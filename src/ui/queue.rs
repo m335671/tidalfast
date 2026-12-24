@@ -2597,6 +2597,7 @@ mod beside_page_tests {
             title: current.name.clone(),
             artists: Vec::new(),
             album: String::new(),
+            album_artist: None,
             art_url: None,
             art_small_url: None,
             duration_ms: current.duration_ms,
