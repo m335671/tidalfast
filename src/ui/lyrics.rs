@@ -533,6 +533,35 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             super::plugin_slots::inline(ui, keys::LYRICS_CONTENT, Position::Prepend);
             super::plugin_slots::inline(ui, keys::LYRICS_LINES, Position::Prepend);
         }
+        let dots = look.is_some_and(|look| look.dots);
+        let glide_of = |index| cascade.map_or(0.0, |cascade| cascade.left(index));
+        // How opaque what is centred at `center` is: it fades out at the edges.
+        let edge_at = |center: f32| {
+            let edge = ((center - viewport.top()).min(viewport.bottom() - center) / (size * 2.0))
+                .clamp(0.0, 1.0);
+            edge * edge * (3.0 - 2.0 * edge)
+        };
+        let paint_dots = |ui: &egui::Ui, row: egui::Rect, rtl: bool, span: (u32, u32)| {
+            let Some(dots) = super::lyric_dots::opacities(heard, span) else {
+                return;
+            };
+            if !ui.is_rect_visible(row) {
+                return;
+            }
+            let shift = look.map_or(0.0, |look| look.shift);
+            let row = row.translate(egui::vec2(if rtl { -shift } else { shift }, 0.0));
+            super::lyric_dots::paint(ui, row, size, rtl, edge_at(row.center().y), dots);
+            if now.playing && !theme::unseen(ui.ctx()) {
+                theme::repaint_after(ui.ctx(), super::lyric_dots::FRAME);
+            }
+        };
+        if let Some(span) = lyrics.intro().filter(|_| dots) {
+            let row = egui::vec2(ui.available_width(), size * super::lyric_dots::ROW);
+            let (row, _) = ui.allocate_exact_size(row, Sense::hover());
+            let rtl = crate::bidi::is_rtl(&lyrics.lines[0].text);
+            paint_dots(ui, row.translate(egui::vec2(0.0, glide_of(0))), rtl, span);
+            ui.add_space(lyrics_follow::LINE_GAP);
+        }
         for (index, line) in lyrics.lines.iter().enumerate() {
             let line_key = luna.then(|| keys::lyric(index));
             let is_active = active == Some(index);
@@ -616,10 +645,8 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 usize::MAX,
                 None,
             );
-            let glide = cascade.map_or(0.0, |cascade| cascade.left(index));
-            let center = ui.cursor().top() + glide + galley.size().y * 0.5;
-            let edge = ((center - viewport.top()).min(viewport.bottom() - center) / (size * 2.0))
-                .clamp(0.0, 1.0);
+            let glide = glide_of(index);
+            let edge = edge_at(ui.cursor().top() + glide + galley.size().y * 0.5);
             let rtl = crate::bidi::is_rtl(text.as_ref());
             let (place, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
@@ -663,8 +690,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 if let Some(range) = selecting.and_then(|s| s.range(index, len)) {
                     let (fill, _) = super::plugin_dom::selection_colors(key);
                     let fill = fill.unwrap_or(ui.visuals().selection.bg_fill);
-                    let opacity =
-                        (style.opacity * dim * edge * edge * (3.0 - 2.0 * edge)).clamp(0.0, 1.0);
+                    let opacity = (style.opacity * dim * edge).clamp(0.0, 1.0);
                     let xf = (style.scale != 1.0).then(|| {
                         egui::emath::TSTransform::new(
                             origin.to_vec2() * (1.0 - style.scale),
@@ -681,16 +707,12 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 }
                 selectable_lines.push((index, rect, key.to_string(), text.to_string(), len));
             }
-            if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(
-                    ui,
-                    rect,
-                    galley,
-                    style,
-                    rtl,
-                    dim * edge * edge * (3.0 - 2.0 * edge),
-                    softness,
-                );
+            if let Some(span) = lyrics.band_break(index).filter(|_| dots) {
+                let next = &lyrics.lines[index + 1].text;
+                let row = place.translate(egui::vec2(0.0, glide));
+                paint_dots(ui, row, crate::bidi::is_rtl(next), span);
+            } else if ui.is_rect_visible(rect) {
+                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim * edge, softness);
             }
             if lyrics.synced
                 && response.clicked()

@@ -307,7 +307,7 @@ pub fn behind_pages(app: &mut App, ui: &egui::Ui) -> bool {
         .settings
         .mods
         .backdrop(&app.mods)
-        .is_some_and(|(hook, _)| hook.everywhere);
+        .is_some_and(|(hook, values)| hook.everywhere(&values));
     if !everywhere || !app.palette.tidal_dark() || app.now_playing().is_none() {
         return false;
     }
@@ -365,7 +365,8 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
             }
             // Without its cover yet, the view is the app's own.
             shade = backdrop.shade || state.covers.current.is_none();
-            mod_moving = state.mod_clock.update(now, playing && !reduced);
+            let runs = playing || !backdrop.pauses(&values);
+            mod_moving = state.mod_clock.update(now, runs && !reduced);
             if let Some(Texture(cover)) = &state.covers.current {
                 let previous = state.covers.previous.as_ref().map_or(cover, |p| &p.0);
                 painter.add(super::mod_shader::shape(

@@ -1572,11 +1572,20 @@ pub fn populate(app: &mut App) {
 }
 
 /// `TIDALFAST_DEMO_LYRICS_SCRIPT=greek|cyrillic|vietnamese|arabic|japanese|mixed`
-/// swaps the sample words for that script, for font screenshots.
+/// swaps the sample words for that script, for font screenshots, and `breaks`
+/// for words with the band alone before and between them.
 #[cfg(any(test, feature = "demo"))]
 fn scripted_lyrics() -> Option<Vec<(u32, &'static str)>> {
     let words: &[&'static str] = match std::env::var("TIDALFAST_DEMO_LYRICS_SCRIPT").ok()?.as_str()
     {
+        "breaks" => {
+            return Some(vec![
+                (90_000, "Streetlights blinking down the river road"),
+                (92_000, ""),
+                (101_000, "Every window holding someone's evening"),
+                (107_500, "I keep the radio low so you can sleep"),
+            ]);
+        }
         "greek" => &[
             "Ακόμα δε μπορώ να πιστέψω",
             "Τα κατάφερες, μου το έδειξες",

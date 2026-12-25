@@ -38,7 +38,7 @@ styles alone, and `examples/mods/drift`, with a shader. Point `$schema` at
 | `styles` | Optional: looks for the app's parts, see below |
 | `buttons` | Optional: buttons that turn styles on and off, see below |
 | `vars` | Optional: CSS variables, such as TIDAL's design tokens: `{ "--wave-color-solid-accent-fill": "#ff8800" }` |
-| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out) |
+| `backdrop` | Optional: `shader`, a file in the mod's folder; `transition`, the seconds from one song's cover to the next (0 to 15, 0.65 when left out), or the `key` of the setting that holds them; `shade`, whether Tidalfast darkens the backdrop behind the text (`true` when left out); `everywhere`, whether it also lies behind every page (`false` when left out); `pauses`, whether its time stops with the song (`true` when left out). These two can also be the `key` of a `switch` that says |
 | `cover` | Optional: `shader` and `transition`, as for `backdrop` |
 | `lyrics` | Optional: a look for the now-playing view's lyrics, see below. No shader |
 
@@ -131,7 +131,7 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 | --- | --- |
 | `u_cover`, `u_previous` | The playing song's cover and the one before, already blurred |
 | `u_mix` | 0 to 1 over a change of cover, at a steady pace |
-| `u_time` | Seconds of play. Slows to a stop on pause, and stands still with reduced motion |
+| `u_time` | Seconds of play. Slows to a stop on pause unless `pauses` is `false`, and stands still with reduced motion |
 | `u_size` | The view's size in pixels |
 | `u_<key>` | Each setting: a `float`, or a `vec3` from 0 to 1 for a colour |
 | `mod_uv()` | This pixel in the view, `0,0` at the top left and `1,1` at the bottom right |
@@ -140,7 +140,8 @@ With `everywhere`, the same backdrop also lies behind the pages, the sidebar and
 the title bar, which let it show, while a song is loaded. It runs on from one to
 the other. This is for Tidalfast's dark look only: the light look and TidaLuna
 themes keep their own colours. The whole window is then drawn up to 30 times a
-second while a song plays, which costs more than a still page.
+second while a song plays, which costs more than a still page. With `pauses` off
+it goes on while the song is paused.
 
 ## Lyrics
 
@@ -157,6 +158,7 @@ that holds it, and each can be left out:
 | `unsung_opacity` | How opaque the other lines are, in percent, 10 to 100 (55 when left out) |
 | `unsung_size` | How large they are beside it, in percent, 50 to 100 (90 when left out) |
 | `cascade` | `true` to move to the next line one line after another (`false` when left out). This one is not a setting's `key` |
+| `dots` | Three dots that fill up while the band plays alone for seven seconds or more: before the first line, and in place of the note at a line without words. `true`, `false` (when left out) or the `key` of a `switch` |
 
 All but `size` are for lyrics with timing.
 

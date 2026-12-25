@@ -27,6 +27,7 @@ pub mod login;
 mod luna_canvas;
 pub(crate) mod luna_settings;
 mod luna_video;
+mod lyric_dots;
 mod lyrics;
 pub mod lyrics_follow;
 pub mod menus;

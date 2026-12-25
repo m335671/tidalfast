@@ -162,6 +162,33 @@ impl Amount {
     }
 }
 
+/// Yes or no, or the key of the switch that says.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Toggle {
+    Fixed(bool),
+    Setting(String),
+}
+
+impl Toggle {
+    /// Whether it is on, given what a setting's `key` stands at.
+    fn on(&self, value: impl Fn(&str) -> f32) -> bool {
+        match self {
+            Self::Fixed(on) => *on,
+            Self::Setting(key) => value(key) >= 0.5,
+        }
+    }
+
+    fn valid(&self, settings: &[ModSetting]) -> bool {
+        match self {
+            Self::Fixed(_) => true,
+            Self::Setting(key) => settings
+                .iter()
+                .any(|s| s.key == *key && s.kind == SettingKind::Switch),
+        }
+    }
+}
+
 /// A part of the app the mod draws.
 #[derive(Clone, Debug, Deserialize)]
 struct HookEntry {
@@ -173,8 +200,11 @@ struct HookEntry {
     #[serde(default = "yes")]
     shade: bool,
     /// The backdrop's: draw it behind every page too.
-    #[serde(default)]
-    everywhere: bool,
+    #[serde(default = "off")]
+    everywhere: Toggle,
+    /// The backdrop's: stand still while the song is paused.
+    #[serde(default = "on")]
+    pauses: Toggle,
 }
 
 /// The words of the now-playing view.
@@ -194,6 +224,8 @@ struct LyricsEntry {
     unsung_size: Amount,
     /// Move to the next line one line after another, not all at once.
     cascade: bool,
+    /// Dots that fill up while the band plays alone.
+    dots: Toggle,
 }
 
 impl Default for LyricsEntry {
@@ -207,6 +239,7 @@ impl Default for LyricsEntry {
             unsung_opacity: Amount::Fixed(LINE_OPACITY_INACTIVE * 100.0),
             unsung_size: Amount::Fixed(LINE_SCALE_INACTIVE * 100.0),
             cascade: false,
+            dots: off(),
         }
     }
 }
@@ -223,10 +256,19 @@ pub struct LyricsLook {
     pub unsung_opacity: f32,
     pub unsung_size: f32,
     pub cascade: bool,
+    pub dots: bool,
 }
 
 fn none() -> Amount {
     Amount::Fixed(0.0)
+}
+
+fn on() -> Toggle {
+    Toggle::Fixed(true)
+}
+
+fn off() -> Toggle {
+    Toggle::Fixed(false)
 }
 
 fn yes() -> bool {
@@ -249,8 +291,8 @@ pub struct Hook {
     pub shader: Shader,
     transition: Option<Amount>,
     pub shade: bool,
-    /// Draw it behind every page, not only the now-playing view.
-    pub everywhere: bool,
+    everywhere: Toggle,
+    pauses: Toggle,
     /// Every `u_` name of the mod's settings and its kind, in the manifest's
     /// order.
     pub uniforms: Vec<(String, SettingKind)>,
@@ -273,12 +315,28 @@ impl Hook {
     pub fn seconds(&self, values: &[f32]) -> Option<f32> {
         match self.transition.as_ref()? {
             Amount::Fixed(seconds) => Some(*seconds),
-            Amount::Setting(key) => self
-                .uniforms
-                .iter()
-                .position(|(name, _)| name.strip_prefix("u_") == Some(key))
-                .and_then(|at| values.get(at).copied()),
+            Amount::Setting(key) => self.value(key, values),
         }
+    }
+
+    /// Whether to draw it behind every page, not only the now-playing view.
+    pub fn everywhere(&self, values: &[f32]) -> bool {
+        self.everywhere
+            .on(|key| self.value(key, values).unwrap_or(0.0))
+    }
+
+    /// Whether its time stops with the song.
+    pub fn pauses(&self, values: &[f32]) -> bool {
+        self.pauses.on(|key| self.value(key, values).unwrap_or(1.0))
+    }
+
+    /// What the setting `key` stands at.
+    fn value(&self, key: &str, values: &[f32]) -> Option<f32> {
+        let at = self
+            .uniforms
+            .iter()
+            .position(|(name, _)| name.strip_prefix("u_") == Some(key))?;
+        values.get(at).copied()
     }
 }
 
@@ -343,7 +401,8 @@ fn load(dir: &Path) -> Result<Mod, String> {
             },
             transition: entry.transition.clone(),
             shade: entry.shade,
-            everywhere: entry.everywhere,
+            everywhere: entry.everywhere.clone(),
+            pauses: entry.pauses.clone(),
             uniforms: manifest
                 .settings
                 .iter()
@@ -449,6 +508,17 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             ));
         }
     }
+    let toggles = manifest
+        .hooks()
+        .flat_map(|hook| [("everywhere", &hook.everywhere), ("pauses", &hook.pauses)])
+        .chain(manifest.lyrics.iter().map(|lyrics| ("dots", &lyrics.dots)));
+    for (name, toggle) in toggles {
+        if !toggle.valid(&manifest.settings) {
+            return Err(format!(
+                "mod.json: {name} must be true, false, or a switch's key"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -529,6 +599,9 @@ impl ModSettings {
                 unsung_opacity: value(&lyrics.unsung_opacity) / 100.0,
                 unsung_size: value(&lyrics.unsung_size) / 100.0,
                 cascade: lyrics.cascade,
+                dots: lyrics
+                    .dots
+                    .on(|key| value(&Amount::Setting(key.to_owned()))),
             })
         })
     }
@@ -619,16 +692,21 @@ mod tests {
     fn a_mod_gives_the_lyrics_a_look_and_the_rest_stays_the_apps_own() {
         let root = crate::paths::unique_test_dir("mods-lyrics");
         for (id, lyrics) in [
-            ("a", r#"{"size": "big", "glow": 30, "cascade": true}"#),
+            (
+                "a",
+                r#"{"size": "big", "glow": 30, "cascade": true, "dots": "shown"}"#,
+            ),
             ("tiny", r#"{"size": 10}"#),
             ("smeared", r#"{"blur": 90}"#),
+            ("slid", r#"{"dots": "big"}"#),
         ] {
             write(
                 &root,
                 id,
                 &format!(
                     r#"{{"api": 1, "name": "x", "lyrics": {lyrics},
-                    "settings": [{{"key": "big", "label": "l", "min": 50, "max": 200, "default": 150}}]}}"#
+                    "settings": [{{"key": "big", "label": "l", "min": 50, "max": 200, "default": 150}},
+                    {{"key": "shown", "label": "l", "type": "switch", "default": true}}]}}"#
                 ),
             );
         }
@@ -649,8 +727,42 @@ mod tests {
                 unsung_opacity: 0.55,
                 unsung_size: 0.9,
                 cascade: true,
+                dots: true,
             })
         );
+    }
+
+    #[test]
+    fn switches_say_where_the_backdrop_is_and_whether_it_pauses() {
+        let root = crate::paths::unique_test_dir("mods-toggles");
+        let backdrop = |id: &str, more: &str| {
+            let manifest = format!(
+                r#"{{"api": 1, "name": "x", "backdrop": {{"shader": "a.frag" {more}}},
+                "settings": [{{"key": "wide", "label": "l", "type": "switch"}},
+                    {{"key": "stops", "label": "l", "type": "switch", "default": true}}]}}"#
+            );
+            write(&root, id, &manifest);
+        };
+        backdrop("plain", "");
+        backdrop("fixed", r#", "everywhere": true, "pauses": false"#);
+        backdrop("set", r#", "everywhere": "wide", "pauses": "stops""#);
+        let mods = scan(&root);
+        let mut settings = ModSettings::default();
+        let state = |settings: &ModSettings| {
+            let (hook, values) = settings.backdrop(&mods).unwrap();
+            (hook.everywhere(&values), hook.pauses(&values))
+        };
+        for (id, state_is) in [
+            ("plain", (false, true)),
+            ("fixed", (true, false)),
+            ("set", (false, true)),
+        ] {
+            settings.set_enabled(&mods, id, true);
+            assert_eq!(state(&settings), state_is, "{id}");
+        }
+        let flipped = [("wide".into(), 1.0), ("stops".into(), 0.0)];
+        settings.values = [("set".into(), flipped.into())].into();
+        assert_eq!(state(&settings), (true, false));
     }
 
     fn write(root: &Path, id: &str, manifest: &str) {

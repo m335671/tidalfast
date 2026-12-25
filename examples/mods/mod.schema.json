@@ -433,7 +433,18 @@
           "type": "boolean"
         },
         "everywhere": {
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "description": "true, false, or the key of the switch that says"
+        },
+        "pauses": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "description": "true, false, or the key of the switch that says"
         }
       }
     },
@@ -502,6 +513,13 @@
         },
         "cascade": {
           "type": "boolean"
+        },
+        "dots": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "description": "true, false, or the key of the switch that says"
         }
       }
     },

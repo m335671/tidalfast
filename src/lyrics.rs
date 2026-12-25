@@ -48,6 +48,9 @@ pub struct Lyrics {
     pub instrumental: bool,
 }
 
+/// The shortest while without words that counts as a break.
+const BREAK_MS: u32 = 7_000;
+
 impl Lyrics {
     /// Words given as TIDAL gives them: timed lines in LRC, else plain
     /// lines; `None` when both are empty.
@@ -87,6 +90,24 @@ impl Lyrics {
             .lines
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
+    }
+
+    /// When the band plays alone before the first line, if that is long
+    /// ([`BREAK_MS`]).
+    pub fn intro(&self) -> Option<(u32, u32)> {
+        let end = self.lines.first()?.at_ms.filter(|_| self.synced)?;
+        (end >= BREAK_MS).then_some((0, end))
+    }
+
+    /// When the band plays alone at line `index`: a line with no words, if it
+    /// is long and words follow.
+    pub fn band_break(&self, index: usize) -> Option<(u32, u32)> {
+        let line = self.lines.get(index)?;
+        if !self.synced || !line.text.is_empty() {
+            return None;
+        }
+        let (start, end) = (line.at_ms?, self.lines.get(index + 1)?.at_ms?);
+        (end.saturating_sub(start) >= BREAK_MS).then_some((start, end))
     }
 
     /// How long until the next line starts, from `position_ms`. A line
@@ -714,6 +735,22 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_whiles_without_words_are_breaks() {
+        let of = |lrc: &str| Lyrics::from_texts(lrc, "").unwrap();
+        let song =
+            of("[00:09.00]One\n[00:12.00]\n[00:20.00]Two\n[00:23.00]\n[00:25.00]Three\n[00:30.00]");
+        assert_eq!(song.intro(), Some((0, 9_000)));
+        let breaks: Vec<_> = (0..song.lines.len()).map(|i| song.band_break(i)).collect();
+        assert_eq!(
+            breaks,
+            [None, Some((12_000, 20_000)), None, None, None, None]
+        );
+        assert_eq!(of("[00:03.00]One").intro(), None);
+        let plain = Lyrics::from_texts("", "One\n\nTwo").unwrap();
+        assert_eq!((plain.intro(), plain.band_break(1)), (None, None));
+    }
 
     #[test]
     fn a_featuring_is_cut_where_it_starts_whatever_the_case_costs() {
