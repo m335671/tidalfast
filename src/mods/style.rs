@@ -470,7 +470,7 @@ fn overlay<'a>(
         version,
         theme_version: version,
         root_theme_version: version,
-        vars,
+        vars: vars.into(),
         ..DomOverlay::default()
     };
     for (part, look) in parts {

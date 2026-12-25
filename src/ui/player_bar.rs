@@ -3144,7 +3144,12 @@ fn quality_popover(
             frame.show(ui, |ui| {
                 ui.set_width(width - 24.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
-                theme::text(ui, &badge.label, theme::bold(14.0), primary_ink);
+                let badge_ink = if is_video {
+                    primary_ink
+                } else {
+                    pop_palette.playing(badge.quality)
+                };
+                theme::text(ui, &badge.label, theme::bold(14.0), badge_ink);
                 theme::text(ui, &badge.detail, theme::regular(12.0), secondary_ink);
                 ui.add_space(4.0);
                 let (sep_rect, _) =
@@ -3173,6 +3178,7 @@ fn quality_popover(
                             &label,
                             &detail,
                             selected,
+                            pop_palette.accent,
                             primary_ink,
                             secondary_ink,
                         ) {
@@ -3188,26 +3194,30 @@ fn quality_popover(
                     let choices = [
                         (
                             "HI_RES_LOSSLESS",
+                            crate::tidal_engine::Quality::HiResLossless,
                             pgettext(locale, "streaming quality", "Max"),
                             gettext(locale, "Up to 24-bit, 192 kHz"),
                         ),
                         (
                             "LOSSLESS",
+                            crate::tidal_engine::Quality::Lossless,
                             pgettext(locale, "streaming quality", "Lossless"),
                             gettext(locale, "16-bit, 44.1 kHz"),
                         ),
                         (
                             "HIGH",
+                            crate::tidal_engine::Quality::High,
                             pgettext(locale, "streaming quality", "High"),
                             gettext(locale, "AAC 320 kbps"),
                         ),
                         (
                             "LOW",
+                            crate::tidal_engine::Quality::Low,
                             pgettext(locale, "streaming quality", "Low"),
                             gettext(locale, "AAC 96 kbps"),
                         ),
                     ];
-                    for (name, label, detail) in &choices {
+                    for (name, tier, label, detail) in &choices {
                         let selected = app.settings.tidal_quality == *name;
                         if quality_popover_choice(
                             ui,
@@ -3215,6 +3225,7 @@ fn quality_popover(
                             label,
                             detail,
                             selected,
+                            pop_palette.playing(*tier),
                             primary_ink,
                             secondary_ink,
                         ) {
@@ -3284,12 +3295,14 @@ fn quality_popover(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quality_popover_choice(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
     label: &str,
     detail: &str,
     selected: bool,
+    selected_ink: Color32,
     primary_ink: Color32,
     secondary_ink: Color32,
 ) -> bool {
@@ -3310,15 +3323,14 @@ fn quality_popover_choice(
         egui::Stroke::new(
             1.5,
             if selected {
-                palette.accent
+                selected_ink
             } else {
                 secondary_ink
             },
         ),
     );
     if selected {
-        ui.painter()
-            .circle_filled(radio_center, 3.2, palette.accent);
+        ui.painter().circle_filled(radio_center, 3.2, selected_ink);
     }
     let text_x = rect.left() + 28.0;
     let label_galley = ui.painter().layout_no_wrap(
@@ -3973,7 +3985,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 4,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         assert!(page_runs_under(&ctx));
@@ -4032,7 +4044,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 5,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         let under = page_bottom(&ctx, &mut app);
@@ -4069,7 +4081,7 @@ mod narrow_tests {
         );
         crate::ui::plugin_dom::test_overlay(Some(DomOverlay {
             version: 5,
-            hosts,
+            hosts: hosts.into(),
             ..DomOverlay::default()
         }));
         let under = page_bottom(&ctx, &mut app);

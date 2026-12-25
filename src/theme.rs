@@ -51,9 +51,10 @@ pub struct Palette {
 /// (#33ffee), which is TIDAL's seek bar, links and the queue's playing song.
 pub const TEAL: Color32 = Color32::from_rgb(0x16, 0xd8, 0xa7);
 
-/// TIDAL's `--market-core-yellow-text-color`, [`TEAL`]'s counterpart for a
-/// song playing in Max (TIDAL desktop 2.48.0).
-const YELLOW: Color32 = Color32::from_rgb(0xff, 0xbf, 0x00);
+/// TIDAL's `--market-core-yellow-text-dark-mode-color` (#ffbf00), [`TEAL`]'s
+/// counterpart for the Max quality pill and a sidebar playlist playing in Max
+/// (TIDAL desktop 2.48.0).
+pub const YELLOW: Color32 = Color32::from_rgb(0xff, 0xbf, 0x00);
 
 impl Palette {
     /// TIDAL's own Dark palette (no theme): the fixed shades sampled from
@@ -108,15 +109,14 @@ impl Palette {
     }
 
     /// What TIDAL draws for the playing playlist in the sidebar (its name
-    /// and the speaker over its cover): its green-teal, not the cyan accent
-    /// of the seek bar and the queue's playing song. Where a Luna theme
-    /// paints the window itself (a light one, whose teal would be unreadable)
-    /// the accent stands in, as TIDAL restyles it there. A dark window a
-    /// theme paints keeps TIDAL's teal while the accent is TIDAL's own
-    /// (Catppuccin Mocha Blue's navy, Tidalify's black and Synthwave '77's
-    /// purple in TIDAL's captures).
-    ///
-    /// It follows the playing song's `quality`, as [`Palette::playing`] does.
+    /// and the speaker over its cover): yellow for Max, green-teal for
+    /// lossless, and the text's own colour for lossy streams (TIDAL desktop
+    /// 2.48.0's `_qualityMax_749cef8` and `_qualityHigh_39ef787`). Where a
+    /// Luna theme paints the window itself (a light one, whose dark-mode
+    /// shades would be unreadable) the palette's own playing colours stand
+    /// in. A dark window a theme paints keeps TIDAL's teal and yellow while
+    /// the accent is TIDAL's own (Catppuccin Mocha Blue's navy, Tidalify's
+    /// black and Synthwave '77's purple in TIDAL's captures).
     pub fn playing_name(&self, quality: Quality) -> Color32 {
         let own = self.tidal_dark() || (self.dark && self.accent == Palette::dark().accent);
         match quality {
@@ -126,10 +126,11 @@ impl Palette {
         }
     }
 
-    /// What TIDAL draws for the playing song in a track list and the queue,
-    /// by its `quality`: yellow for Max, the accent for lossless, the text's
-    /// own colour for less (its `_qualityMax_`, `_qualityHigh_` and
-    /// `_qualityLow_` rules, TIDAL desktop 2.48.0).
+    /// What TIDAL draws for the playing song in a track list, uploads, Home
+    /// and the queue, by its `quality`: yellow for Max, the accent for
+    /// lossless, and the text's own colour for lossy streams (TIDAL desktop
+    /// 2.48.0's `_textMax_`/`_qualityMax_`, `_textHigh_`/`_qualityHigh_` and
+    /// `_qualityLow_` rules).
     pub fn playing(&self, quality: Quality) -> Color32 {
         match quality {
             Quality::HiResLossless => self.warning,
@@ -138,11 +139,21 @@ impl Palette {
         }
     }
 
-    /// `color`, one of those, for an icon on a darkened cover: the light
-    /// theme's text would not show there.
+    /// `color` from [`Self::playing`] or [`Self::playing_name`] for an icon
+    /// drawn over a darkened cover scrim: Light mode's dark ink, dark gold,
+    /// and deep teal switch to bright high-contrast shades so they remain
+    /// legible over the black scrim.
     pub fn on_cover(&self, color: Color32) -> Color32 {
         if color == self.text {
             Color32::WHITE
+        } else if !self.dark && !self.themed {
+            if color == self.warning {
+                Palette::dark().warning
+            } else if color == self.accent {
+                Palette::dark().accent
+            } else {
+                color
+            }
         } else {
             color
         }
@@ -549,7 +560,17 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     style.spacing.interact_size = Vec2::new(40.0, 28.0);
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.scroll = egui::style::ScrollStyle {
+    style.spacing.scroll = default_scroll_style();
+    style.interaction.selectable_labels = false;
+    style.interaction.tooltip_delay = 0.4;
+    style.animation_time = crate::motion::ANIMATION_TIME;
+    style.url_in_tooltip = false;
+}
+
+/// Tidalfast's native floating scrollbar look before any Luna CSS theme
+/// overrides `scrollbar-width`, `scrollbar-color`, or `::-webkit-scrollbar*`.
+pub fn default_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
         bar_width: 8.0,
         floating_width: 6.0,
         floating_allocated_width: 0.0,
@@ -563,11 +584,7 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
         interact_handle_opacity: 0.85,
         foreground_color: true,
         ..egui::style::ScrollStyle::floating()
-    };
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 0.4;
-    style.animation_time = crate::motion::ANIMATION_TIME;
-    style.url_in_tooltip = false;
+    }
 }
 
 /// Hanken Grotesk at its four weights with the monochrome emoji face right behind it
@@ -1621,6 +1638,10 @@ mod tests {
         assert_eq!(dark.playing_name(Quality::Low), dark.text);
         let light = Palette::light();
         assert_eq!(light.playing_name(Quality::Lossless), light.accent);
+        assert_eq!(light.playing_name(Quality::HiResLossless), light.warning);
+        assert_eq!(light.on_cover(light.text), Color32::WHITE);
+        assert_eq!(light.on_cover(light.warning), dark.warning);
+        assert_eq!(light.on_cover(light.accent), dark.accent);
         let themed = Palette {
             themed: true,
             own_surfaces: false,
@@ -1642,6 +1663,7 @@ mod tests {
             Color32::from_rgb(0x16, 0xd8, 0xa7),
             "TIDAL keeps its own sidebar under a theme that only sets root tokens"
         );
+        assert_eq!(tokens_only.playing_name(Quality::HiResLossless), YELLOW);
     }
 
     /// A theme that paints a dark window of its own and leaves TIDAL's
@@ -1658,6 +1680,7 @@ mod tests {
             ..dark
         };
         assert_eq!(painted.playing_name(Quality::Lossless), TEAL);
+        assert_eq!(painted.playing_name(Quality::HiResLossless), YELLOW);
         let light = Palette {
             themed: true,
             own_surfaces: false,
