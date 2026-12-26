@@ -986,11 +986,10 @@ fn big_cover(app: &App, ui: &mut egui::Ui, cover: Rect) {
             now.playing,
         );
     }
-    // A cover a theme restyles changes the theme's way.
     if let Some(url) = url
-        && style.is_none()
+        && let Some(radius) = super::mod_cover::corners(style.as_ref(), 0.0)
     {
-        super::mod_cover::paint(app, ui, "now-playing-view", cover, 0.0, url);
+        super::mod_cover::paint(app, ui, "now-playing-view", cover, radius, url);
     }
     // What plugins put in the tilting box (after the picture, or at its
     // end) leans with it.

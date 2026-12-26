@@ -838,11 +838,10 @@ fn now_playing_block(
             3.0,
             style.as_ref(),
         );
-        // A cover a theme restyles changes the theme's way.
         if let Some(url) = url
-            && style.is_none()
+            && let Some(radius) = super::mod_cover::corners(style.as_ref(), 3.0)
         {
-            super::mod_cover::paint(app, ui, "player-bar", cover_rect, 3.0, url);
+            super::mod_cover::paint(app, ui, "player-bar", cover_rect, radius, url);
         }
     }
     let song = app.now_playing_item();
@@ -2201,7 +2200,7 @@ fn transport(
     if !plugin_bar && duration > 0 {
         let hover_x = ui.ctx().input(|input| {
             input.pointer.hover_pos().and_then(|pos| {
-                let over = slider_rect.expand2(vec2(0.0, 4.0)).contains(pos);
+                let over = slider_rect.contains(pos);
                 (over || app.seek_preview.is_some()).then_some(pos.x)
             })
         });

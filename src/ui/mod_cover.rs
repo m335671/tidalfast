@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use egui::Rect;
 
+use super::plugin_dom::CoverStyle;
 use super::{cover_tilt, mod_shader, widgets};
 use crate::app::App;
 
@@ -75,6 +76,18 @@ fn seed(key: &str) -> f32 {
     (hash % 1000) as f32 / 1000.0
 }
 
+/// The corners a change is drawn with, over a cover with `style` or else
+/// `radius`; `None` where it is not drawn. A cover a theme restyles changes
+/// the theme's way, and so does one the shader cannot match (recoloured or
+/// see-through), but a mod that rounds the cover keeps its own change.
+pub fn corners(style: Option<&CoverStyle>, radius: f32) -> Option<f32> {
+    let Some(style) = style else {
+        return Some(radius);
+    };
+    let plain = style.filter.is_none() && style.opacity >= 1.0;
+    (plain && !super::plugin_dom::over_tidal()).then(|| style.radius.unwrap_or(radius))
+}
+
 /// Paints the turned-on mod's change of cover over the cover of `url` at
 /// `rect`, inside its tilt. `place` tells apart the places that show it.
 pub fn paint(app: &App, ui: &egui::Ui, place: &str, rect: Rect, radius: f32, url: &str) {
@@ -121,6 +134,21 @@ pub fn paint(app: &App, ui: &egui::Ui, place: &str, rect: Rect, radius: f32, url
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cover_a_mod_rounds_keeps_its_change() {
+        let rounded = CoverStyle {
+            radius: Some(10.0),
+            ..CoverStyle::plain()
+        };
+        assert_eq!(corners(None, 3.0), Some(3.0));
+        assert_eq!(corners(Some(&rounded), 3.0), Some(10.0));
+        let faded = CoverStyle {
+            opacity: 0.5,
+            ..CoverStyle::plain()
+        };
+        assert_eq!(corners(Some(&faded), 3.0), None);
+    }
 
     #[test]
     fn a_change_runs_only_between_two_covers_seen_one_after_the_other() {
