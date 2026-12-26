@@ -153,23 +153,63 @@ impl Softness {
     }
 }
 
+/// How many times the size [`fine`] lays letters out at.
+const FINE: f32 = 2.0;
+
+/// `galley` laid out twice as large, to be drawn at half its size: letters
+/// that Windows would have smoothed across only, in steps at this size, are
+/// then smoothed both ways. `None` where they are already, or where the larger
+/// words would not break into the same rows.
+pub fn fine(
+    ui: &egui::Ui,
+    galley: &egui::Galley,
+    font: &egui::FontId,
+    color: Color32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    use egui::epaint::text::GlyphRasterization;
+    let options = ui.visuals().text_options;
+    // Colour emoji are painted over the letters egui itself draws.
+    let emoji = |c: char| matches!(u32::from(c), 0x2600..=0x27bf | 0x1f000..);
+    if options.glyph_rasterization != GlyphRasterization::HorizontalOnly
+        || galley.text().contains(emoji)
+    {
+        return None;
+    }
+    let fine = crate::bidi::layout(
+        ui.painter(),
+        galley.text(),
+        egui::FontId::new(font.size * FINE, font.family.clone()),
+        color,
+        galley.job.wrap.max_width * FINE,
+        usize::MAX,
+        None,
+    );
+    let rows = |galley: &egui::Galley| -> Vec<usize> {
+        let rows = galley.rows.iter();
+        rows.map(|row| row.char_count_including_newline().0)
+            .collect()
+    };
+    (rows(&fine) == rows(galley)).then_some(fine)
+}
+
 /// Draws `galley` at `rect` scaled by `style` around the middle of the
 /// start edge (left, or right for right-to-left text), faded by
-/// `style.opacity * extra`.
+/// `style.opacity`. Where the words are not blurred, they are drawn from
+/// `fine` when there is one.
 pub fn paint_line(
     ui: &egui::Ui,
     rect: Rect,
     galley: std::sync::Arc<egui::Galley>,
     style: LineStyle,
     rtl: bool,
-    extra: f32,
     softness: Softness,
+    fine: impl FnOnce(&egui::Galley) -> Option<std::sync::Arc<egui::Galley>>,
 ) {
     let origin = Pos2::new(
         if rtl { rect.right() } else { rect.left() },
         rect.center().y,
     );
-    let opacity = (style.opacity * extra).clamp(0.0, 1.0);
+    let opacity = style.opacity.clamp(0.0, 1.0);
     let scale = style.scale;
     let shape = TextShape::new(
         crate::bidi::galley_pos(rect, &galley),
@@ -192,6 +232,22 @@ pub fn paint_line(
         && let Some(blurred) = soft(softness.blur, over)
     {
         painter.add(blurred);
+        return;
+    }
+    if let Some(fine) = fine(&shape.galley) {
+        // From a whole pixel, so that two rows of the letters make one.
+        let ppp = ui.ctx().pixels_per_point();
+        let at = (place.pos.to_vec2() * ppp).round() / ppp;
+        let mut fine = TextShape::new(at.to_pos2(), fine, Color32::WHITE);
+        let zoom = scale / FINE;
+        if let Some(sharp) = super::soft_text::sharp(&fine, zoom, over) {
+            painter.add(sharp);
+            return;
+        }
+        fine.pos = Pos2::ZERO;
+        let mut shape = Shape::Text(fine.with_opacity_factor(opacity));
+        shape.transform(egui::emath::TSTransform::new(at, zoom));
+        painter.add(shape);
         return;
     }
     let mut shape = Shape::Text(shape);
@@ -548,6 +604,38 @@ mod tests {
             }
         }
         (at, frames)
+    }
+
+    #[test]
+    fn fine_letters_keep_the_rows_and_are_twice_the_size() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let options = &mut ui.visuals_mut().text_options;
+            options.glyph_rasterization = egui::epaint::text::GlyphRasterization::HorizontalOnly;
+            let font = crate::theme::bold(31.0);
+            for text in ["Do you, do you, do you think of us?", "one", ""] {
+                let galley = crate::bidi::layout(
+                    ui.painter(),
+                    text,
+                    font.clone(),
+                    Color32::WHITE,
+                    260.0,
+                    usize::MAX,
+                    None,
+                );
+                let fine = fine(ui, &galley, &font, Color32::WHITE).expect(text);
+                let off = fine.size() / FINE - galley.size();
+                assert!(off.abs().max_elem() < 2.0, "{text}: {off}");
+            }
+            let options = &mut ui.visuals_mut().text_options;
+            options.glyph_rasterization = egui::epaint::text::GlyphRasterization::Symmetric;
+            let galley = ui
+                .painter()
+                .layout_no_wrap("a".into(), font.clone(), Color32::WHITE);
+            assert!(super::fine(ui, &galley, &font, Color32::WHITE).is_none());
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

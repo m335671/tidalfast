@@ -262,7 +262,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(12.0);
         for (index, line) in lyrics.lines.iter().enumerate() {
             let is_active = active == Some(index);
-            let style = if lyrics.synced {
+            let mut style = if lyrics.synced {
                 lyrics_follow::line_style(ui.ctx(), scope, index, is_active)
             } else {
                 lyrics_follow::LineStyle::settled(true)
@@ -301,7 +301,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
             if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim, Default::default());
+                style.opacity *= dim;
+                lyrics_follow::paint_line(ui, rect, galley, style, rtl, Default::default(), |_| {
+                    None
+                });
             }
             crate::autoscroll::row(ui, &response);
             if lyrics.synced
@@ -720,7 +723,13 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 let row = place.translate(egui::vec2(0.0, glide));
                 paint_dots(ui, row, crate::bidi::is_rtl(next), span);
             } else if ui.is_rect_visible(rect) {
-                lyrics_follow::paint_line(ui, rect, galley, style, rtl, dim * edge, softness);
+                // Without a mod the words stay as TIDAL draws them.
+                let fine = |galley: &egui::Galley| {
+                    look?;
+                    lyrics_follow::fine(ui, galley, &theme::bold(size), color)
+                };
+                style.opacity *= dim * edge;
+                lyrics_follow::paint_line(ui, rect, galley, style, rtl, softness, fine);
             }
             if lyrics.synced
                 && response.clicked()

@@ -184,6 +184,27 @@ pub fn shape(
     }))
 }
 
+/// `text`, `zoom` times its size from its own place, at `opacity` in place of
+/// its own: sharp, with its edges as smooth as the font texture has them.
+/// egui makes those of light text heavier, as Chromium does on Windows, which
+/// large letters show as steps. `None` where the window cannot draw it.
+pub fn sharp(text: &TextShape, zoom: f32, opacity: f32) -> Option<egui::Shape> {
+    let bounds = text.galley.mesh_bounds;
+    if !super::backdrop::available() || opacity <= 0.0 || !bounds.is_positive() {
+        return None;
+    }
+    let rect = (bounds * zoom).translate(text.pos.to_vec2());
+    let text = text.clone();
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        // SAFETY: as for [`shape`].
+        unsafe { draw_sharp(&info, painter, &text, zoom, opacity) };
+    });
+    Some(egui::Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: Arc::new(callback),
+    }))
+}
+
 /// The box a blur of `sigma` pixels has around `text`: where it starts from the
 /// text's own place, and its size, both in whole pixels. It goes by the blur
 /// alone, as the picture kept of it does.
@@ -248,6 +269,35 @@ impl Programs {
         }
     }
 
+    /// Draws `letters` into the bound target of `size` pixels, whose corner is
+    /// at `min` in their points, at `scale` pixels a point.
+    unsafe fn put(
+        &self,
+        gl: &glow::Context,
+        font: glow::Texture,
+        letters: &[Vertex],
+        (min, scale): ([f32; 2], f32),
+        size: [f32; 2],
+    ) {
+        unsafe {
+            gl.use_program(Some(self.text));
+            let [scale_at, min_at, size_at, font_at] = &self.text_at;
+            gl.uniform_1_f32(scale_at.as_ref(), scale);
+            gl.uniform_2_f32(min_at.as_ref(), min[0], min[1]);
+            gl.uniform_2_f32(size_at.as_ref(), size[0], size[1]);
+            gl.uniform_1_i32(font_at.as_ref(), 0);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(font));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            let parts = letters.iter().flatten();
+            let bytes: Vec<u8> = parts.flat_map(|part| part.to_ne_bytes()).collect();
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, letters.len() as i32);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+
     /// `text` blurred by `sigma` pixels in its [`room`], kept or made now, and
     /// its [`tone`].
     unsafe fn blurred(
@@ -277,16 +327,6 @@ impl Programs {
             gl.viewport(0, 0, size[0], size[1]);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.use_program(Some(self.text));
-            let [scale_at, min_at, size_at, font_at] = &self.text_at;
-            gl.uniform_1_f32(scale_at.as_ref(), scale);
-            let [x, y] = min.map(|at| at as f32 / scale);
-            gl.uniform_2_f32(min_at.as_ref(), x, y);
-            gl.uniform_2_f32(size_at.as_ref(), size[0] as f32, size[1] as f32);
-            gl.uniform_1_i32(font_at.as_ref(), 0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(font));
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             let mut vertices = letters(text);
             let tone = tone(&vertices);
             if tone.is_some() {
@@ -294,14 +334,14 @@ impl Programs {
                     vertex[4..].fill(1.0);
                 }
             }
-            let bytes: Vec<u8> = vertices
-                .iter()
-                .flatten()
-                .flat_map(|part| part.to_ne_bytes())
-                .collect();
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
-            gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            let min = min.map(|at| at as f32 / scale);
+            self.put(
+                gl,
+                font,
+                &vertices,
+                (min, scale),
+                size.map(|side| side as f32),
+            );
 
             gl.disable(glow::BLEND);
             let (halvings, mut left_over) = plan(sigma, size);
@@ -348,6 +388,61 @@ impl Programs {
     }
 }
 
+/// Sets the window as the target, within the callback's clip, blended over.
+unsafe fn over_window(gl: &glow::Context, info: &egui::PaintCallbackInfo) {
+    let [screen_w, screen_h] = info.screen_size_px;
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.viewport(0, 0, screen_w as i32, screen_h as i32);
+        gl.enable(glow::SCISSOR_TEST);
+        let clip = info.clip_rect_in_pixels();
+        gl.scissor(
+            clip.left_px,
+            clip.from_bottom_px,
+            clip.width_px,
+            clip.height_px,
+        );
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_func_separate(
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE_MINUS_DST_ALPHA,
+            glow::ONE,
+        );
+    }
+}
+
+unsafe fn draw_sharp(
+    info: &egui::PaintCallbackInfo,
+    painter: &egui_glow::Painter,
+    text: &TextShape,
+    zoom: f32,
+    opacity: f32,
+) {
+    let gl = painter.gl();
+    let Ok(mut all) = GPU.lock() else {
+        return;
+    };
+    let Some(font) = painter.texture(egui::TextureId::default()) else {
+        return;
+    };
+    let mut vertices = letters(text);
+    for part in vertices.iter_mut().flat_map(|vertex| &mut vertex[4..]) {
+        *part *= opacity.min(1.0);
+    }
+    let min = [text.pos.x, text.pos.y].map(|at| -at / zoom);
+    let size = info.screen_size_px.map(|side| side as f32);
+    unsafe {
+        if let Some(gpu) = all.get_or_insert_with(gl, || Programs::new(gl)).as_mut() {
+            over_window(gl, info);
+            let scale = info.pixels_per_point * zoom;
+            gpu.put(gl, font, &vertices, (min, scale), size);
+        }
+        super::backdrop::restore(gl);
+    }
+}
+
 unsafe fn draw(
     info: &egui::PaintCallbackInfo,
     painter: &egui_glow::Painter,
@@ -387,24 +482,7 @@ unsafe fn draw(
         let (Some((less, _)), Some((more, tone))) = (soft(0), soft(1)) else {
             return super::backdrop::restore(gl);
         };
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.viewport(0, 0, screen_w as i32, screen_h as i32);
-        gl.enable(glow::SCISSOR_TEST);
-        let clip = info.clip_rect_in_pixels();
-        gl.scissor(
-            clip.left_px,
-            clip.from_bottom_px,
-            clip.width_px,
-            clip.height_px,
-        );
-        gl.enable(glow::BLEND);
-        gl.blend_equation(glow::FUNC_ADD);
-        gl.blend_func_separate(
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE_MINUS_DST_ALPHA,
-            glow::ONE,
-        );
+        over_window(gl, info);
         gl.use_program(Some(gpu.lay));
         gl.bind_vertex_array(Some(gpu.vao));
         let [
