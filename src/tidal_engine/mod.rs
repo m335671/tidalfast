@@ -1555,6 +1555,9 @@ impl Core {
         let Some(stream) = &mut self.current else {
             return;
         };
+        // The position is where the packet starts, and the output says how long
+        // that waits from now: writing it can take the packet's whole length.
+        let handed_over = Instant::now();
         match stream.poll() {
             Poll::Pcm { rate, samples, .. } => self.write(rate, samples),
             Poll::Pending => {}
@@ -1568,7 +1571,7 @@ impl Core {
             {
                 let mut state = lock(&self.state);
                 state.position_ms = position_ms;
-                state.position_at = Some(Instant::now());
+                state.position_at = Some(handed_over);
             }
             self.report();
         }
