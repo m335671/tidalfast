@@ -157,6 +157,7 @@ that holds it, and each can be left out:
 | `blur` | How blurred the furthest lines are, in percent of the letters' size, 0 to 20 (0 when left out). Nearer lines are blurred less, and none while you scroll by hand |
 | `unsung_opacity` | How opaque the other lines are, in percent, 10 to 100 (55 when left out) |
 | `unsung_size` | How large they are beside it, in percent, 50 to 100 (90 when left out) |
+| `lead` | How many milliseconds before its time a line comes, -2000 to 2000 (0 when left out). A line takes about 500 to light up |
 | `cascade` | `true` to move to the next line one line after another (`false` when left out). This one is not a setting's `key` |
 | `dots` | Three dots that fill up while the band plays alone for seven seconds or more: before the first line, and in place of the note at a line without words. `true`, `false` (when left out) or the `key` of a `switch` |
 

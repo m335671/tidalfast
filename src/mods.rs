@@ -28,6 +28,8 @@ const MAX_TRANSITION: f32 = 15.0;
 const MAX_LYRICS_SHIFT: f32 = 64.0;
 /// The most a line of lyrics is blurred, in percent of its letters' size.
 const MAX_LYRICS_BLUR: f32 = 20.0;
+/// The furthest a mod moves the lyrics from their time, in milliseconds.
+const MAX_LYRICS_LEAD: f32 = 2_000.0;
 
 /// What Settings saves of mods, by the mods' folder names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -222,6 +224,8 @@ struct LyricsEntry {
     /// How opaque, and how large beside it, the other lines are, in percent.
     unsung_opacity: Amount,
     unsung_size: Amount,
+    /// How long before its time a line comes, in milliseconds.
+    lead: Amount,
     /// Move to the next line one line after another, not all at once.
     cascade: bool,
     /// Dots that fill up while the band plays alone.
@@ -238,6 +242,7 @@ impl Default for LyricsEntry {
             blur: none(),
             unsung_opacity: Amount::Fixed(LINE_OPACITY_INACTIVE * 100.0),
             unsung_size: Amount::Fixed(LINE_SCALE_INACTIVE * 100.0),
+            lead: none(),
             cascade: false,
             dots: off(),
         }
@@ -245,7 +250,7 @@ impl Default for LyricsEntry {
 }
 
 /// The look of the now-playing view's words, as the mod's settings stand.
-/// All but `shift` are fractions.
+/// All but `shift` and `lead` are fractions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LyricsLook {
     pub size: f32,
@@ -255,6 +260,8 @@ pub struct LyricsLook {
     pub blur: f32,
     pub unsung_opacity: f32,
     pub unsung_size: f32,
+    /// How many milliseconds before its time a line comes.
+    pub lead: i32,
     pub cascade: bool,
     pub dots: bool,
 }
@@ -499,6 +506,7 @@ fn check(manifest: &Manifest) -> Result<(), String> {
             ("blur", &lyrics.blur, 0.0, MAX_LYRICS_BLUR),
             ("unsung_opacity", &lyrics.unsung_opacity, 10.0, 100.0),
             ("unsung_size", &lyrics.unsung_size, 50.0, 100.0),
+            ("lead", &lyrics.lead, -MAX_LYRICS_LEAD, MAX_LYRICS_LEAD),
         ]
     });
     for (name, amount, min, max) in transitions.chain(lyrics) {
@@ -598,6 +606,7 @@ impl ModSettings {
                 blur: value(&lyrics.blur) / 100.0,
                 unsung_opacity: value(&lyrics.unsung_opacity) / 100.0,
                 unsung_size: value(&lyrics.unsung_size) / 100.0,
+                lead: value(&lyrics.lead) as i32,
                 cascade: lyrics.cascade,
                 dots: lyrics
                     .dots
@@ -694,11 +703,12 @@ mod tests {
         for (id, lyrics) in [
             (
                 "a",
-                r#"{"size": "big", "glow": 30, "cascade": true, "dots": "shown"}"#,
+                r#"{"size": "big", "glow": 30, "cascade": true, "dots": "shown", "lead": 500}"#,
             ),
             ("tiny", r#"{"size": 10}"#),
             ("smeared", r#"{"blur": 90}"#),
             ("slid", r#"{"dots": "big"}"#),
+            ("hasty", r#"{"lead": 5000}"#),
         ] {
             write(
                 &root,
@@ -726,6 +736,7 @@ mod tests {
                 blur: 0.0,
                 unsung_opacity: 0.55,
                 unsung_size: 0.9,
+                lead: 500,
                 cascade: true,
                 dots: true,
             })

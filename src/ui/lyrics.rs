@@ -446,7 +446,11 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
     };
 
-    let heard = app.lyrics_position_ms(&now);
+    let look = app.settings.mods.lyrics(&app.mods);
+    // A mod that has the lines come early (they take a moment to light up)
+    // moves all that goes by the song.
+    let lead = look.map_or(0, |look| look.lead);
+    let heard = app.lyrics_position_ms(&now).saturating_add_signed(lead);
     let active = lyrics.active_line(heard);
     let viewport = ui.available_rect_before_wrap();
     let scope = egui::Id::new(("fullscreen-lyrics-follow", &now.uri));
@@ -465,7 +469,6 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     let following = app.lyrics_following && !manual_scroll;
     let mut target = None;
     // TIDAL: 40 points across a 740-point column.
-    let look = app.settings.mods.lyrics(&app.mods);
     let size =
         (ui.available_width() * 0.054).clamp(28.0, 42.0) * look.map_or(1.0, |look| look.size);
     // All lines keep the same font metrics so highlighting cannot rewrap the
