@@ -679,6 +679,9 @@ pub struct App {
     pub mod_styles: crate::mods::style::Styles,
     /// Settings, Mods: show the parts' names under the pointer.
     pub mod_part_names: bool,
+    /// How often to paint this pass's shapes again before the next pass: only
+    /// a mod's backdrop moves (`eframe::App::replay_every`).
+    pub replay: Option<std::time::Duration>,
     pub softened_covers: crate::images::SoftenedCovers,
     /// The track the lyrics below are for.
     pub lyrics_uri: Option<String>,
@@ -1203,6 +1206,7 @@ impl App {
             mod_install: crate::model::ModInstall::default(),
             mod_styles: Default::default(),
             mod_part_names: false,
+            replay: None,
             dirs,
             settings,
             applied_proxy,

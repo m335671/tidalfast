@@ -351,16 +351,19 @@ opt-level = 2
 # without allocating, and the crmne/winit pin below. Every egui crate comes
 # from the same revision so they share one emath and epaint.
 # Move to crmne/egui again once it carries these changes.
-ecolor = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-eframe = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-egui = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-egui-wgpu = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-egui-winit = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-egui_extras = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-egui_glow = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-emath = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-epaint = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
-epaint_default_fonts = { git = "https://github.com/CIoudGuy/egui", rev = "7d769601a355b4e8b5e53409a9cd0015edc5f10d" }
+# This fork's copy of that revision, branch mods, beside this folder, adds
+# `eframe::App::replay_every`: the last frame painted again without a new
+# pass, for a mod's backdrop that moves behind a page that does not.
+ecolor = { path = "../egui-tidalfast/crates/ecolor" }
+eframe = { path = "../egui-tidalfast/crates/eframe" }
+egui = { path = "../egui-tidalfast/crates/egui" }
+egui-wgpu = { path = "../egui-tidalfast/crates/egui-wgpu" }
+egui-winit = { path = "../egui-tidalfast/crates/egui-winit" }
+egui_extras = { path = "../egui-tidalfast/crates/egui_extras" }
+egui_glow = { path = "../egui-tidalfast/crates/egui_glow" }
+emath = { path = "../egui-tidalfast/crates/emath" }
+epaint = { path = "../egui-tidalfast/crates/epaint" }
+epaint_default_fonts = { path = "../egui-tidalfast/crates/epaint_default_fonts" }
 # crmne/winit apps-0.30, shared with the same apps: winit 0.30.13 plus Wayland
 # `Occluded` for the xdg-shell suspended state with commits on the app's behalf
 # while it isn't presenting (rust-windowing/winit#4709, #4710), macOS Quit

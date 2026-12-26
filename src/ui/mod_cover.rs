@@ -98,6 +98,7 @@ pub fn paint(app: &App, ui: &egui::Ui, place: &str, rect: Rect, radius: f32, url
                 cover_tilt::projected(rect),
                 hook,
                 mod_shader::Frame {
+                    since: None,
                     cover: cover.id,
                     previous: previous.id,
                     fit: [cover, previous].map(|t| widgets::cover_uv(t.size, rect).size()),

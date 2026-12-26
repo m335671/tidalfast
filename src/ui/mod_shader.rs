@@ -2,6 +2,7 @@
 //! egui paint callbacks.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -83,6 +84,9 @@ pub struct Frame {
     pub mix: f32,
     /// The hook's clock, in seconds.
     pub time: f32,
+    /// Since when it runs on by itself, where the shape is painted again
+    /// without being made anew.
+    pub since: Option<Instant>,
     /// The mod's settings, in its manifest's order.
     pub values: Vec<f32>,
 }
@@ -268,7 +272,10 @@ unsafe fn draw(
         gl.uniform_1_f32(mix.as_ref(), frame.mix);
         gl.uniform_1_f32(radius_at.as_ref(), radius);
         gl.uniform_1_f32(seed.as_ref(), frame.seed);
-        gl.uniform_1_f32(time.as_ref(), frame.time);
+        let run = frame
+            .since
+            .map_or(0.0, |since| since.elapsed().as_secs_f32());
+        gl.uniform_1_f32(time.as_ref(), frame.time + run);
         for (((_, kind), at), value) in hook.uniforms.iter().zip(settings).zip(&frame.values) {
             if *kind == SettingKind::Color {
                 let [r, g, b] = crate::mods::rgb(*value).map(|part| f32::from(part) / 255.0);

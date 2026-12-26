@@ -1419,6 +1419,10 @@ impl eframe::App for Shell {
         false
     }
 
+    fn replay_every(&mut self) -> Option<std::time::Duration> {
+        self.app.replay.take()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(feature = "demo")]
         {
@@ -1444,6 +1448,8 @@ impl eframe::App for Shell {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Whatever draws the backdrop in this pass asks again.
+        self.app.replay = None;
         // A window restored where no monitor shows it any more (a display
         // unplugged since) comes back onto one.
         if !std::mem::replace(&mut self.recovery_checked, true) && !dev_window_placed() {

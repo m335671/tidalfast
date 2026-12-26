@@ -281,13 +281,21 @@ struct ModClock {
     /// 0 stopped, 1 at full speed.
     speed: f32,
     seen: f64,
+    /// The last pass was painted again until this one, and time ran on.
+    replayed: bool,
 }
 
 impl ModClock {
     /// Moves to `now`; whether time still runs.
     fn update(&mut self, now: f64, playing: bool) -> bool {
+        let gone = (now - std::mem::replace(&mut self.seen, now)).max(0.0) as f32;
+        if std::mem::take(&mut self.replayed) {
+            // All of it was shown, at full speed: go on from there.
+            self.time += gone;
+            return playing || self.speed > 0.0;
+        }
         // Capped, so a view that was away goes on from where it stood.
-        let step = (now - std::mem::replace(&mut self.seen, now)).clamp(0.0, 0.1) as f32;
+        let step = gone.min(0.1);
         let ease = step / COAST_SECONDS as f32;
         self.speed = (self.speed + if playing { ease } else { -ease }).clamp(0.0, 1.0);
         self.time += step * self.speed;
@@ -348,6 +356,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
         .and_then(|now| now.art_small.clone().or_else(|| now.art_url.clone()));
     let fading;
     let mut mod_moving = false;
+    let mut replays = false;
     let mut shade = true;
     match (mod_backdrop, app.settings.player_background) {
         (Some((backdrop, values)), _) => {
@@ -367,6 +376,16 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
             shade = backdrop.shade || state.covers.current.is_none();
             let runs = playing || !backdrop.pauses(&values);
             mod_moving = state.mod_clock.update(now, runs && !reduced);
+            // At a steady pace the shader can keep the time itself. A plugin's
+            // canvases are drawn only as they were asked for.
+            replays = cfg!(windows)
+                && mod_moving
+                && runs
+                && state.mod_clock.speed >= 1.0
+                && !fading
+                && !super::plugin_dom::over_tidal()
+                && !crate::video_cover::drives_passes_now(&ctx)
+                && !crate::theme::unseen(&ctx);
             if let Some(Texture(cover)) = &state.covers.current {
                 let previous = state.covers.previous.as_ref().map_or(cover, |p| &p.0);
                 painter.add(super::mod_shader::shape(
@@ -381,6 +400,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
                         seed: 0.0,
                         mix,
                         time: state.mod_clock.time,
+                        since: replays.then(std::time::Instant::now),
                         values,
                     },
                 ));
@@ -445,7 +465,12 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     // the two timers need not each wake the window.
     let turning =
         (state.spin.moving(now) || mod_moving) && !crate::video_cover::drives_passes_now(&ctx);
-    if !minimised && !crate::theme::unseen(&ctx) && (fading || turning) {
+    replays &= !minimised;
+    state.mod_clock.replayed = replays;
+    if replays {
+        app.replay = Some(Duration::from_secs_f64(FRAME));
+        state.due = None;
+    } else if !minimised && !crate::theme::unseen(&ctx) && (fading || turning) {
         let due = next_frame(now, state.due);
         state.due = Some(due);
         // `repaint_after` adds back the frame egui takes off a timed
@@ -911,6 +936,14 @@ mod tests {
         assert_eq!(clock.time, stopped);
         clock.update(1000.0, true);
         assert!(clock.time - stopped <= 0.1, "time away does not count");
+
+        // Painted again since the last pass, all the time between was shown.
+        clock.speed = 1.0;
+        clock.replayed = true;
+        let shown = clock.time;
+        assert!(clock.update(1005.0, false));
+        assert!((clock.time - shown - 5.0).abs() < 1e-3);
+        assert_eq!(clock.speed, 1.0, "it slows down from the pause on");
     }
 
     #[test]

@@ -1319,7 +1319,6 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "ecolor"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "bytemuck",
  "emath",
@@ -1329,7 +1328,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1365,7 +1363,6 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1386,7 +1383,6 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1405,7 +1401,6 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1427,7 +1422,6 @@ dependencies = [
 [[package]]
 name = "egui_extras"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "ahash",
  "egui",
@@ -1443,7 +1437,6 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1462,7 +1455,6 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 [[package]]
 name = "emath"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1561,7 +1553,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1587,7 +1578,6 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.36.2"
-source = "git+https://github.com/CIoudGuy/egui?rev=7d769601a355b4e8b5e53409a9cd0015edc5f10d#7d769601a355b4e8b5e53409a9cd0015edc5f10d"
 
 [[package]]
 name = "equivalent"
