@@ -566,8 +566,10 @@ fn demo_album_shelves(app: &mut App) -> Vec<AlbumShelf> {
     // The pages behind View all hold the same cards in full.
     for entry in &shelves {
         if let Some(path) = &entry.shelf.more {
-            app.shelf_pages
-                .insert(path.clone(), Loadable::Loaded(vec![entry.shelf.clone()]));
+            app.shelf_pages.insert(
+                path.clone(),
+                Loadable::Loaded(vec![entry.shelf.clone()].into()),
+            );
         }
     }
     shelves
@@ -857,9 +859,9 @@ fn home_feed_tabs(app: &mut App, tracks: &[Track]) {
         albums("Uploads for purchase", vec![purchase; ALBUMS.len()]),
     ];
     app.home_tabs
-        .insert("editorial".into(), Loadable::Loaded(editorial));
+        .insert("editorial".into(), Loadable::Loaded(editorial.into()));
     app.home_tabs
-        .insert("uploads".into(), Loadable::Loaded(uploads));
+        .insert("uploads".into(), Loadable::Loaded(uploads.into()));
 }
 
 fn activity(app: &mut App) {
@@ -1446,137 +1448,143 @@ pub fn populate(app: &mut App) {
     };
     app.shelf_pages.insert(
         crate::ui::explore::PATH.into(),
-        Loadable::Loaded(vec![
-            // TIDAL 2.47.0's Explore leads with Featured: an album, a TIDAL
-            // Magazine article and a TIDAL page (2026-10-29).
-            Shelf {
-                title: "Featured".into(),
-                kind: "FEATURED_PROMOTIONS".into(),
-                items: vec![ShelfItem::Album(album(0))],
-                promos: vec![
-                    crate::api::models::Promo {
-                        kicker: "TIDAL EXCLUSIVE: UPLOAD FOR PURCHASE".into(),
-                        title: "Live at the Garden".into(),
-                        text: "\u{2018}Live at the Garden\u{2019} EP".into(),
-                        image: image(310).first().map(|image| image.url.clone()),
-                        item: Some(ShelfItem::Album(album(0))),
-                        link: None,
-                    },
-                    crate::api::models::Promo {
-                        kicker: "TIDAL MAGAZINE".into(),
-                        title: "Behind the live EP".into(),
-                        text: "The story behind the new live EP".into(),
-                        image: image(311).first().map(|image| image.url.clone()),
-                        item: None,
-                        link: Some(crate::api::models::PromoLink::Url(
-                            "https://tidal.com/magazine/article/demo/1-1".into(),
-                        )),
-                    },
-                    crate::api::models::Promo {
-                        kicker: "LISTEN".into(),
-                        title: "Uploads for Purchase".into(),
-                        text: "Support Independent Artists".into(),
-                        image: image(312).first().map(|image| image.url.clone()),
-                        item: None,
-                        link: Some(crate::api::models::PromoLink::Page(
-                            "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into(),
-                        )),
-                    },
-                ],
-                ..Default::default()
-            },
-            cloud(
-                "Genres",
-                links(
-                    &[
-                        "Hip-Hop",
-                        "Pop",
-                        "R&B / Soul",
-                        "Rock / Indie",
-                        "Dance & Electronic",
-                        "Latin",
-                        "Country",
-                        "Jazz",
-                        "Reggae / Dancehall",
-                        "Classical",
-                        "Metal",
-                        "Blues",
-                        "Folk",
+        Loadable::Loaded(
+            vec![
+                // TIDAL 2.47.0's Explore leads with Featured: an album, a TIDAL
+                // Magazine article and a TIDAL page (2026-10-29).
+                Shelf {
+                    title: "Featured".into(),
+                    kind: "FEATURED_PROMOTIONS".into(),
+                    items: vec![ShelfItem::Album(album(0))],
+                    promos: vec![
+                        crate::api::models::Promo {
+                            kicker: "TIDAL EXCLUSIVE: UPLOAD FOR PURCHASE".into(),
+                            title: "Live at the Garden".into(),
+                            text: "\u{2018}Live at the Garden\u{2019} EP".into(),
+                            image: image(310).first().map(|image| image.url.clone()),
+                            item: Some(ShelfItem::Album(album(0))),
+                            link: None,
+                        },
+                        crate::api::models::Promo {
+                            kicker: "TIDAL MAGAZINE".into(),
+                            title: "Behind the live EP".into(),
+                            text: "The story behind the new live EP".into(),
+                            image: image(311).first().map(|image| image.url.clone()),
+                            item: None,
+                            link: Some(crate::api::models::PromoLink::Url(
+                                "https://tidal.com/magazine/article/demo/1-1".into(),
+                            )),
+                        },
+                        crate::api::models::Promo {
+                            kicker: "LISTEN".into(),
+                            title: "Uploads for Purchase".into(),
+                            text: "Support Independent Artists".into(),
+                            image: image(312).first().map(|image| image.url.clone()),
+                            item: None,
+                            link: Some(crate::api::models::PromoLink::Page(
+                                "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into(),
+                            )),
+                        },
                     ],
-                    "genre",
+                    ..Default::default()
+                },
+                cloud(
+                    "Genres",
+                    links(
+                        &[
+                            "Hip-Hop",
+                            "Pop",
+                            "R&B / Soul",
+                            "Rock / Indie",
+                            "Dance & Electronic",
+                            "Latin",
+                            "Country",
+                            "Jazz",
+                            "Reggae / Dancehall",
+                            "Classical",
+                            "Metal",
+                            "Blues",
+                            "Folk",
+                        ],
+                        "genre",
+                    ),
                 ),
-            ),
-            cloud(
-                "Moods & Activities",
-                links(
-                    &[
-                        "For DJs",
-                        "TIDAL Magazine",
-                        "Record Labels",
-                        "Artist Experiences",
-                        "Autumn",
-                        "Sleep",
-                        "Wellness",
-                        "Workout",
-                        "Credits",
-                        "Celebration",
-                        "Party",
-                        "Focus",
-                    ],
-                    "mood",
+                cloud(
+                    "Moods & Activities",
+                    links(
+                        &[
+                            "For DJs",
+                            "TIDAL Magazine",
+                            "Record Labels",
+                            "Artist Experiences",
+                            "Autumn",
+                            "Sleep",
+                            "Wellness",
+                            "Workout",
+                            "Credits",
+                            "Celebration",
+                            "Party",
+                            "Focus",
+                        ],
+                        "mood",
+                    ),
                 ),
-            ),
-            cloud(
-                "Decades",
-                links(
-                    &[
-                        "1950s", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s",
-                    ],
-                    "decade",
+                cloud(
+                    "Decades",
+                    links(
+                        &[
+                            "1950s", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s",
+                        ],
+                        "decade",
+                    ),
                 ),
-            ),
-            Shelf {
-                links: links(
-                    &["New", "Top", "Videos", "HiRes", "Clean Content"],
-                    "explore",
-                ),
-                ..Default::default()
-            },
-        ]),
+                Shelf {
+                    links: links(
+                        &["New", "Top", "Videos", "HiRes", "Clean Content"],
+                        "explore",
+                    ),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ),
     );
     app.page_titles
         .insert("pages/genre_hip-hop".into(), "Hip-Hop".into());
     app.shelf_pages.insert(
         "pages/genre_hip-hop".into(),
-        Loadable::Loaded(vec![
-            Shelf {
-                title: "Playlists".into(),
-                items: (0..PLAYLISTS.len())
-                    .map(|i| ShelfItem::Playlist(playlist(i)))
-                    .collect(),
-                more: Some("pages/data/genre-playlists".into()),
-                ..Default::default()
-            },
-            Shelf {
-                title: "New Tracks".into(),
-                items: tracks
-                    .iter()
-                    .take(8)
-                    .cloned()
-                    .map(ShelfItem::Track)
-                    .collect(),
-                more: Some("pages/data/genre-tracks".into()),
-                ..Default::default()
-            },
-            Shelf {
-                title: "New Albums".into(),
-                items: (0..ALBUMS.len())
-                    .map(|i| ShelfItem::Album(album(i)))
-                    .collect(),
-                more: Some("pages/data/genre-albums".into()),
-                ..Default::default()
-            },
-        ]),
+        Loadable::Loaded(
+            vec![
+                Shelf {
+                    title: "Playlists".into(),
+                    items: (0..PLAYLISTS.len())
+                        .map(|i| ShelfItem::Playlist(playlist(i)))
+                        .collect(),
+                    more: Some("pages/data/genre-playlists".into()),
+                    ..Default::default()
+                },
+                Shelf {
+                    title: "New Tracks".into(),
+                    items: tracks
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .map(ShelfItem::Track)
+                        .collect(),
+                    more: Some("pages/data/genre-tracks".into()),
+                    ..Default::default()
+                },
+                Shelf {
+                    title: "New Albums".into(),
+                    items: (0..ALBUMS.len())
+                        .map(|i| ShelfItem::Album(album(i)))
+                        .collect(),
+                    more: Some("pages/data/genre-albums".into()),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ),
     );
 
     // Search.
