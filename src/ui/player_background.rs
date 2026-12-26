@@ -308,7 +308,7 @@ pub fn behind_pages(app: &mut App, ui: &egui::Ui) -> bool {
         .mods
         .backdrop(&app.mods)
         .is_some_and(|(hook, values)| hook.everywhere(&values));
-    if !everywhere || !app.palette.tidal_dark() || app.now_playing().is_none() {
+    if !everywhere || !app.palette.tidal_dark() || app.now_playing_shared().is_none() {
         return false;
     }
     let window = ui.max_rect();
@@ -325,7 +325,7 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
     let now = ctx.input(|input| input.time);
     let pass = ctx.cumulative_pass_nr();
     let mut state = ctx.data_mut(|data| data.get_temp::<State>(state_id()).unwrap_or_default());
-    let playing = app.now_playing().is_some_and(|now| now.playing);
+    let playing = app.now_playing_shared().is_some_and(|now| now.playing);
     let mod_backdrop = app.settings.mods.backdrop(&app.mods);
     let reduced = crate::motion::reduced(&ctx);
     if state.pass != Some(pass) {
@@ -344,8 +344,8 @@ pub fn paint(app: &mut App, ui: &egui::Ui, rect: Rect, clip: Rect) {
         );
     }
     let art = app
-        .now_playing()
-        .and_then(|now| now.art_small.or(now.art_url));
+        .now_playing_shared()
+        .and_then(|now| now.art_small.clone().or_else(|| now.art_url.clone()));
     let fading;
     let mut mod_moving = false;
     let mut shade = true;

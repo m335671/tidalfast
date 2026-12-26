@@ -91,8 +91,28 @@ pub struct Frame {
 /// shaders' serials; `None` for one that did not compile.
 struct Gpu {
     vao: glow::VertexArray,
-    programs: Vec<(u64, Option<glow::Program>)>,
+    programs: Vec<(u64, Option<Made>)>,
 }
+
+/// A program, and where its uniforms are: [`NAMES`], then the settings.
+struct Made {
+    program: glow::Program,
+    at: Vec<Option<glow::UniformLocation>>,
+}
+
+/// The uniforms [`draw`] sets itself.
+const NAMES: [&str; 10] = [
+    "u_cover",
+    "u_previous",
+    "u_cover_fit",
+    "u_previous_fit",
+    "u_corners",
+    "u_size",
+    "u_mix",
+    "u_radius",
+    "u_seed",
+    "u_time",
+];
 
 /// The backdrop and the cover.
 const PARTS: usize = 2;
@@ -187,11 +207,20 @@ unsafe fn draw(
             if gpu.programs.len() == PARTS
                 && let (_, Some(old)) = gpu.programs.remove(0)
             {
-                gl.delete_program(old);
+                gl.delete_program(old.program);
             }
             let made = shader_header(gl)
                 .ok_or_else(|| "needs OpenGL 3 or OpenGL ES 3".to_owned())
-                .and_then(|header| program(gl, header, VERTEX, &source(hook)));
+                .and_then(|header| program(gl, header, VERTEX, &source(hook)))
+                .map(|program| {
+                    let settings = hook.uniforms.iter().map(|(name, _)| name.as_str());
+                    let names = NAMES.into_iter().chain(settings);
+                    let at = names.map(|name| gl.get_uniform_location(program, name));
+                    Made {
+                        at: at.collect(),
+                        program,
+                    }
+                });
             gpu.programs.push((
                 serial,
                 made.map_err(|error| {
@@ -201,39 +230,51 @@ unsafe fn draw(
                 .ok(),
             ));
         }
-        let Some(program) = gpu
-            .programs
-            .iter()
-            .find_map(|(held, program)| program.filter(|_| *held == serial))
+        let made = gpu.programs.iter().find(|(held, _)| *held == serial);
+        let Some(Made { program, at }) = made.and_then(|(_, made)| made.as_ref()) else {
+            return;
+        };
+        let (own, settings) = at.split_at(NAMES.len());
+        let [
+            cover_at,
+            previous_at,
+            cover_fit,
+            previous_fit,
+            corners_at,
+            size_at,
+            mix,
+            radius_at,
+            seed,
+            time,
+        ] = own
         else {
             return;
         };
-        let at = |name: &str| gl.get_uniform_location(program, name);
-        gl.use_program(Some(program));
+        gl.use_program(Some(*program));
         gl.bind_vertex_array(Some(gpu.vao));
-        for (unit, name, texture) in [(0, "u_cover", cover), (1, "u_previous", previous)] {
+        for (unit, at, texture) in [(0, cover_at, cover), (1, previous_at, previous)] {
             gl.active_texture(glow::TEXTURE0 + unit);
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.uniform_1_i32(at(name).as_ref(), unit as i32);
+            gl.uniform_1_i32(at.as_ref(), unit as i32);
         }
         gl.active_texture(glow::TEXTURE0);
         // egui_glow's viewport is the callback's rect, which the corners are
         // measured in.
-        gl.uniform_3_f32_slice(at("u_corners").as_ref(), corners);
-        gl.uniform_2_f32(at("u_size").as_ref(), size.x, size.y);
-        for (name, fit) in ["u_cover_fit", "u_previous_fit"].into_iter().zip(frame.fit) {
-            gl.uniform_2_f32(at(name).as_ref(), fit.x, fit.y);
+        gl.uniform_3_f32_slice(corners_at.as_ref(), corners);
+        gl.uniform_2_f32(size_at.as_ref(), size.x, size.y);
+        for (at, fit) in [cover_fit, previous_fit].into_iter().zip(frame.fit) {
+            gl.uniform_2_f32(at.as_ref(), fit.x, fit.y);
         }
-        gl.uniform_1_f32(at("u_mix").as_ref(), frame.mix);
-        gl.uniform_1_f32(at("u_radius").as_ref(), radius);
-        gl.uniform_1_f32(at("u_seed").as_ref(), frame.seed);
-        gl.uniform_1_f32(at("u_time").as_ref(), frame.time);
-        for ((name, kind), value) in hook.uniforms.iter().zip(&frame.values) {
+        gl.uniform_1_f32(mix.as_ref(), frame.mix);
+        gl.uniform_1_f32(radius_at.as_ref(), radius);
+        gl.uniform_1_f32(seed.as_ref(), frame.seed);
+        gl.uniform_1_f32(time.as_ref(), frame.time);
+        for (((_, kind), at), value) in hook.uniforms.iter().zip(settings).zip(&frame.values) {
             if *kind == SettingKind::Color {
                 let [r, g, b] = crate::mods::rgb(*value).map(|part| f32::from(part) / 255.0);
-                gl.uniform_3_f32(at(name).as_ref(), r, g, b);
+                gl.uniform_3_f32(at.as_ref(), r, g, b);
             } else {
-                gl.uniform_1_f32(at(name).as_ref(), *value);
+                gl.uniform_1_f32(at.as_ref(), *value);
             }
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);

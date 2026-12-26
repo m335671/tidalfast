@@ -477,6 +477,10 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
     let cascade = lyrics_follow::cascade(ui.ctx(), scope);
+    // Lines that move are described anew each frame: only where someone reads it.
+    let described = super::plugin_dom::over_tidal()
+        || app.mod_part_names
+        || super::plugin_dom::on() && app.mod_styles.names_lyrics();
     // A plugin scrolled the lyrics box (`scrollTo` on
     // `[data-test=now-playing-lyrics]`, as lyrics plugins that place the sung
     // line themselves do): the view goes there, and that is not the reader
@@ -524,7 +528,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         let mut selectable_lines: Vec<(usize, egui::Rect, String, String, usize)> = Vec::new();
         // Luna: lyrics plugins (radiant-lyrics) may hide TIDAL's lines and
         // draw their own in the container.
-        let luna = super::plugin_dom::on();
+        let luna = described;
         let native_hidden = luna && super::plugin_dom::hidden(keys::LYRICS);
         if luna {
             super::plugin_slots::inline(ui, keys::LYRICS_CONTAINER, Position::Prepend);
@@ -562,6 +566,7 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             paint_dots(ui, row.translate(egui::vec2(0.0, glide_of(0))), rtl, span);
             ui.add_space(lyrics_follow::LINE_GAP);
         }
+        let mut last_in_view = None;
         for (index, line) in lyrics.lines.iter().enumerate() {
             let line_key = luna.then(|| keys::lyric(index));
             let is_active = active == Some(index);
@@ -585,7 +590,8 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 lyrics_follow::LineStyle::settled(true)
             };
-            let mut dim = if lyrics.synced {
+            // A mod's blur, or its choice of none, stands for this.
+            let dim = if lyrics.synced && look.is_none() {
                 lyrics_follow::blur_dimming(ui.ctx(), scope, index, active, following)
             } else {
                 1.0
@@ -600,8 +606,6 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     scale: between(look.unsung_size),
                     opacity: between(look.unsung_opacity),
                 };
-                // The mod's blur, or its choice of none, stands for this.
-                dim = 1.0;
                 shift = look.shift * lit;
                 softness = lyrics_follow::Softness::glow(look.glow, size);
                 softness.glow_opacity *= lit;
@@ -707,6 +711,10 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 }
                 selectable_lines.push((index, rect, key.to_string(), text.to_string(), len));
             }
+            // It counts where it comes to rest too: a jump there would show.
+            if ui.is_rect_visible(place) || ui.is_rect_visible(rect) {
+                last_in_view = Some(index);
+            }
             if let Some(span) = lyrics.band_break(index).filter(|_| dots) {
                 let next = &lyrics.lines[index + 1].text;
                 let row = place.translate(egui::vec2(0.0, glide));
@@ -740,6 +748,9 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 super::plugin_slots::inline(ui, key, Position::After);
             }
             ui.add_space(lyrics_follow::LINE_GAP);
+        }
+        if let Some(last) = last_in_view.filter(|_| cascade.is_some()) {
+            lyrics_follow::cascade_ends_at(ui.ctx(), scope, last);
         }
         // Past the first or last selectable line the drag reaches its
         // start or end, as in a browser.
@@ -799,14 +810,16 @@ pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     // Scrolling by hand means the reader wants to look elsewhere; the Sync
     // Lyrics button picks the song back up.
     let max = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
-    super::plugin_dom::note(|f| {
-        if let Some(np) = f.now_playing.as_mut() {
-            np.lyrics_scroll = Some([
-                scroll.state.offset.y,
-                scroll.content_size.y.max(scroll.inner_rect.height()),
-            ]);
-        }
-    });
+    if described {
+        super::plugin_dom::note(|f| {
+            if let Some(np) = f.now_playing.as_mut() {
+                np.lyrics_scroll = Some([
+                    scroll.state.offset.y,
+                    scroll.content_size.y.max(scroll.inner_rect.height()),
+                ]);
+            }
+        });
+    }
     if let Some((mask, from)) = mask {
         super::plugin_slots::apply_mask(ui.ctx(), ui.layer_id(), from, viewport, &mask);
     }
@@ -870,7 +883,9 @@ pub(super) fn wake_for_next_line(ctx: &egui::Context, lyrics: &crate::lyrics::Ly
         return;
     }
     if let Some(wait) = lyrics.until_next_line(heard) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(u64::from(wait) + 2));
+        // egui takes a frame off a timed request: this puts it back, or the
+        // frames in between would all ask again.
+        theme::repaint_after(ctx, std::time::Duration::from_millis(u64::from(wait) + 2));
     }
 }
 

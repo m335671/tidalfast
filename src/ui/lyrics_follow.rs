@@ -181,14 +181,15 @@ pub fn paint_line(
     place.pos = origin + (shape.pos - origin) * scale;
     let painter = ui.painter();
     let over = opacity * painter.opacity();
-    let soft = |spread: f32, opacity: f32| super::soft_text::shape(&place, scale, spread, opacity);
-    if let Some(glow) = soft(softness.glow * scale, softness.glow_opacity * over) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let soft =
+        |spread: f32, opacity: f32| super::soft_text::shape(&place, scale, spread, opacity, frame);
+    if let Some(glow) = soft(softness.glow, softness.glow_opacity * over) {
         painter.add(glow);
     }
-    let blur = softness.blur * scale;
     // Less than half a pixel does not show.
-    if blur * ui.ctx().pixels_per_point() > 0.5
-        && let Some(blurred) = soft(blur, over)
+    if softness.blur * scale * ui.ctx().pixels_per_point() > 0.5
+        && let Some(blurred) = soft(softness.blur, over)
     {
         painter.add(blurred);
         return;
@@ -214,6 +215,8 @@ pub struct Cascade {
     /// When it is first drawn, then how long ago that was.
     since: Option<f64>,
     age: f32,
+    /// The last line in view, which ends it.
+    last: usize,
 }
 
 impl Cascade {
@@ -237,8 +240,14 @@ impl Cascade {
         self.by * (1.0 - there)
     }
 
+    /// How long the lines in view take to reach their places.
+    fn arrival(&self) -> f32 {
+        let after = self.last.saturating_sub(self.line).min(Self::LINES);
+        Self::RISE + after as f32 * Self::STEP
+    }
+
     fn done(&self) -> bool {
-        self.age >= Self::RISE + Self::SETTLE + Self::LINES as f32 * Self::STEP
+        self.age >= self.arrival() + Self::SETTLE
     }
 }
 
@@ -254,10 +263,26 @@ pub fn cascade(ctx: &Context, scope: Id) -> Option<Cascade> {
         state.cascade = state.cascade.filter(|cascade| !cascade.done());
         state.cascade
     });
-    if cascade.is_some() {
-        ctx.request_repaint();
+    if let Some(cascade) = cascade {
+        // What is left to settle then is under two pixels, a few frames' worth.
+        let settling = cascade.by.abs() * (Cascade::PEAK - 1.0) * ctx.pixels_per_point();
+        if cascade.age > cascade.arrival() && settling < 2.0 {
+            crate::theme::repaint_after(ctx, crate::theme::AMBIENT_FRAME);
+        } else {
+            ctx.request_repaint();
+        }
     }
     cascade
+}
+
+/// Notes that line `last` is the last one in view while a cascade runs.
+pub fn cascade_ends_at(ctx: &Context, scope: Id, last: usize) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<State>(state_id(scope));
+        if let Some(cascade) = &mut state.cascade {
+            cascade.last = last;
+        }
+    });
 }
 
 /// The scroll glide towards the current line.
@@ -413,6 +438,7 @@ pub fn after(
                     by,
                     since: None,
                     age: 0.0,
+                    last: line + Cascade::LINES,
                 });
                 immediate = true;
             }
@@ -618,6 +644,24 @@ mod tests {
         let fast = a.follow(0.0, 100.0, 1.0 / 30.0, false);
         let slow = b.follow(0.0, 100.0, 2.0, false);
         assert_eq!(fast, slow);
+    }
+
+    #[test]
+    fn a_cascade_ends_with_the_last_line_in_view() {
+        let cascade = |last, age| Cascade {
+            line: 3,
+            by: 80.0,
+            since: None,
+            age,
+            last,
+        };
+        let whole = Cascade::RISE + Cascade::SETTLE;
+        assert!(!cascade(9, whole + 5.0 * Cascade::STEP).done());
+        assert!(cascade(9, whole + 6.0 * Cascade::STEP + 0.001).done());
+        assert_eq!(cascade(9, whole + 6.0 * Cascade::STEP + 0.001).left(9), 0.0);
+        // Lines above it go with it, and the far ones all at once.
+        assert!(cascade(1, whole + 0.001).done());
+        assert!(!cascade(90, whole + 19.0 * Cascade::STEP).done());
     }
 
     #[test]

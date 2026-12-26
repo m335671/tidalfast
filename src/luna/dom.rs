@@ -824,7 +824,12 @@ impl DomOverlay {
     pub fn host(&self, key: &str) -> Option<&HostOverride> {
         self.hosts.get(key).or_else(|| {
             let mut last_first = self.patterns.iter().rev();
-            let found = last_first.find(|(pattern, _)| fits(pattern, key));
+            // Most keys fit none: their first letter tells for next to nothing.
+            let first = key.as_bytes().first();
+            let found = last_first.find(|(pattern, _)| {
+                let start = pattern.as_bytes().first();
+                (start == first || start == Some(&b'*')) && fits(pattern, key)
+            });
             found.map(|(_, host)| host)
         })
     }

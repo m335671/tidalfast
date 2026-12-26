@@ -4,20 +4,21 @@
 //! An egui paint callback draws the letters from egui's font texture into a
 //! texture of its own, blurs that with the passes of [`super::backdrop`], and
 //! lays the result into the window. The result is kept, so text that only
-//! moves or fades is not blurred again. Without OpenGL 3 (or GLES 3) there is
-//! none.
+//! moves, fades or changes size is not blurred again. A blur that changes runs
+//! through a few kept ones, each two mixed. Without OpenGL 3 (or GLES 3) there
+//! is none.
 
 use std::sync::{Arc, Mutex};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
+use egui::Color32;
 use egui::epaint::TextShape;
-use egui::{Color32, Pos2, Rect};
 
 use super::backdrop::{ContextCache, Gpu, QUAD_VS, plan, program, shader_header};
 
-/// The most blurred texts kept: a view of lyrics, twice over.
-const KEPT: usize = 32;
+/// The most blurred texts kept however many a frame draws.
+const KEPT: usize = 160;
 
 /// Position in points from the text's own, place in the font texture in texels, and colour.
 type Vertex = [f32; 8];
@@ -50,47 +51,71 @@ void main() {
 ";
 
 const LAY_FS: &str = r"
-uniform sampler2D u_tex;
-uniform vec2 u_src_size;
+uniform sampler2D u_less;
+uniform sampler2D u_more;
+uniform float u_part;
+uniform vec4 u_fit;
 uniform vec4 u_region;
 uniform float u_opacity;
+uniform vec4 u_tone;
 out vec4 o_color;
+vec4 at(sampler2D tex, vec2 uv) {
+    vec2 edge = 0.5 / vec2(textureSize(tex, 0));
+    return texture(tex, clamp(uv, edge, 1.0 - edge));
+}
 void main() {
-    vec2 q = (gl_FragCoord.xy - u_region.xy) * (u_src_size / u_region.zw);
-    q = clamp(q, vec2(0.5), u_src_size - vec2(0.5));
-    o_color = texture(u_tex, q / u_src_size) * u_opacity;
+    vec2 uv = (gl_FragCoord.xy - u_region.xy) / u_region.zw;
+    vec4 soft = mix(at(u_less, uv * u_fit.xy - u_fit.zw), at(u_more, uv), u_part);
+    o_color = (u_tone.a > 0.0 ? soft.r * u_tone : soft) * u_opacity;
 }
 ";
 
 struct Programs {
     text: glow::Program,
+    /// Where `u_scale`, `u_min`, `u_size` and `u_font` are.
+    text_at: [Option<glow::UniformLocation>; 4],
     lay: glow::Program,
+    /// Where `u_quad`, `u_less`, `u_more`, `u_part`, `u_fit`, `u_region`,
+    /// `u_opacity` and `u_tone` are.
+    lay_at: [Option<glow::UniformLocation>; 8],
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     blur: Gpu,
     kept: Vec<Kept>,
-    /// Counts the draws, to tell which text was drawn longest ago.
-    clock: u64,
 }
 
 /// A blurred text, as [`key`] tells it from others.
 struct Kept {
     key: u64,
     texture: glow::Texture,
-    size: [i32; 2],
+    /// The one colour of its letters, of which the texture then holds only how
+    /// much there is, in a quarter of the memory.
+    tone: Option<[f32; 4]>,
+    /// The frame it was drawn in last.
     used: u64,
 }
 
 static GPU: Mutex<ContextCache<glow::Context, Option<Programs>>> = Mutex::new(ContextCache::new());
 
-/// The letters of `text`, `zoom` times their size, as triangles.
-fn letters(text: &TextShape, zoom: f32) -> Vec<Vertex> {
+/// The blurs kept that `sigma` pixels lies between, and how far it is from the
+/// first to the second. Each spreads twice as much as the one before, counted
+/// in variance, by which two Gaussians mix into the look of one between them.
+fn between(sigma: f32) -> ([f32; 2], f32) {
+    let variance = sigma * sigma;
+    let less = variance.log2().floor().exp2();
+    ([less, less * 2.0].map(f32::sqrt), variance / less - 1.0)
+}
+
+/// The letters of `text` as triangles.
+fn letters(text: &TextShape) -> Vec<Vertex> {
     let mut vertices = Vec::new();
     for row in &text.galley.rows {
         let mesh = &row.visuals.mesh;
-        vertices.extend(mesh.indices.iter().map(|index| {
+        // An emoji's place is held by a letter without colour.
+        let shown = |index: &&u32| mesh.vertices[**index as usize].color != Color32::TRANSPARENT;
+        vertices.extend(mesh.indices.iter().filter(shown).map(|index| {
             let vertex = mesh.vertices[*index as usize];
-            let pos = (vertex.pos.to_vec2() + row.pos.to_vec2()) * zoom;
+            let pos = vertex.pos.to_vec2() + row.pos.to_vec2();
             let color = match vertex.color {
                 Color32::PLACEHOLDER => text.fallback_color,
                 color => color,
@@ -102,9 +127,16 @@ fn letters(text: &TextShape, zoom: f32) -> Vec<Vertex> {
     vertices
 }
 
+/// The colour of `letters` when they all have the same.
+fn tone(letters: &[Vertex]) -> Option<[f32; 4]> {
+    let color = |vertex: &Vertex| [vertex[4], vertex[5], vertex[6], vertex[7]];
+    let first = color(letters.first()?);
+    (first[3] > 0.0 && letters.iter().all(|vertex| color(vertex) == first)).then_some(first)
+}
+
 /// Tells one blurred text from another: its words as laid out, their colour,
 /// and the blur.
-fn key(text: &TextShape, zoom: f32, sigma: f32) -> u64 {
+fn key(text: &TextShape, sigma: f32) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     let galley = &text.galley;
@@ -115,32 +147,52 @@ fn key(text: &TextShape, zoom: f32, sigma: f32) -> u64 {
     for part in [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y] {
         part.to_bits().hash(&mut hasher);
     }
-    for part in [zoom, sigma, galley.pixels_per_point] {
+    for part in [sigma, galley.pixels_per_point] {
         part.to_bits().hash(&mut hasher);
     }
     hasher.finish()
 }
 
 /// `text`, `zoom` times its size from its own place, blurred by a Gaussian of
-/// `sigma` points, at `opacity` in place of its own. `None` where the window
-/// cannot draw it, or nothing would show.
-pub fn shape(text: &TextShape, zoom: f32, sigma: f32, opacity: f32) -> Option<egui::Shape> {
-    let bounds = text.galley.mesh_bounds * zoom;
-    if !super::backdrop::available() || opacity <= 0.0 || !bounds.is_positive() {
+/// `sigma` points at its full size, at `opacity` in place of its own. `None`
+/// where the window cannot draw it, or nothing would show. `frame` counts the
+/// window's frames.
+pub fn shape(
+    text: &TextShape,
+    zoom: f32,
+    sigma: f32,
+    opacity: f32,
+    frame: u64,
+) -> Option<egui::Shape> {
+    let bounds = text.galley.mesh_bounds;
+    let seen = opacity > 0.0 && sigma > 0.0 && zoom > 0.0;
+    if !super::backdrop::available() || !seen || !bounds.is_positive() {
         return None;
     }
-    let bounds = bounds.expand(sigma * 3.0 + 1.0);
-    let rect = bounds.translate(text.pos.to_vec2());
+    // Room for the wider of the two blurs it is mixed of, in whole pixels.
+    let bounds = bounds.expand(sigma * std::f32::consts::SQRT_2 * 3.0 + 3.0);
+    let rect = (bounds * zoom).translate(text.pos.to_vec2());
     let text = text.clone();
     let callback = egui_glow::CallbackFn::new(move |info, painter| {
         // SAFETY: as for `backdrop::shape`: egui_glow's context is current,
         // and it sets again every state changed here but those put back.
-        unsafe { draw(&info, painter, &text, bounds, zoom, sigma, opacity) };
+        unsafe { draw(&info, painter, &text, zoom, (sigma, opacity), frame) };
     });
     Some(egui::Shape::Callback(egui::PaintCallback {
         rect,
         callback: Arc::new(callback),
     }))
+}
+
+/// The box a blur of `sigma` pixels has around `text`: where it starts from the
+/// text's own place, and its size, both in whole pixels. It goes by the blur
+/// alone, as the picture kept of it does.
+fn room(text: &TextShape, sigma: f32, scale: f32) -> ([i32; 2], [i32; 2]) {
+    let bounds = text.galley.mesh_bounds;
+    let around = (sigma * 3.0).ceil() as i32 + 1;
+    let start = [bounds.min.x, bounds.min.y].map(|at| (at * scale).floor() as i32 - around);
+    let end = [bounds.max.x, bounds.max.y].map(|at| (at * scale).ceil() as i32 + around);
+    (start, [end[0] - start[0], end[1] - start[1]])
 }
 
 impl Programs {
@@ -170,33 +222,45 @@ impl Programs {
                     offset,
                 );
             }
+            let text_at = ["u_scale", "u_min", "u_size", "u_font"]
+                .map(|name| gl.get_uniform_location(text, name));
+            let lay_at = [
+                "u_quad",
+                "u_less",
+                "u_more",
+                "u_part",
+                "u_fit",
+                "u_region",
+                "u_opacity",
+                "u_tone",
+            ]
+            .map(|name| gl.get_uniform_location(lay, name));
             Some(Self {
                 text,
+                text_at,
                 lay,
+                lay_at,
                 vao,
                 vbo,
                 blur: Gpu::new(gl)?,
                 kept: Vec::new(),
-                clock: 0,
             })
         }
     }
 
-    /// The blurred `text` kept under `key`, made now if there is none. `min`
-    /// and `size` are its box: from the text's own place in points, and in
-    /// pixels.
+    /// `text` blurred by `sigma` pixels in its [`room`], kept or made now, and
+    /// its [`tone`].
     unsafe fn blurred(
         &mut self,
         painter: &egui_glow::Painter,
-        (text, zoom, sigma, scale): (&TextShape, f32, f32, f32),
-        min: Pos2,
-        size: [i32; 2],
-    ) -> Option<(glow::Texture, [i32; 2])> {
-        self.clock += 1;
-        let key = key(text, zoom, sigma * scale);
+        (text, sigma, scale): (&TextShape, f32, f32),
+        (min, size): ([i32; 2], [i32; 2]),
+        frame: u64,
+    ) -> Option<(glow::Texture, Option<[f32; 4]>)> {
+        let key = key(text, sigma);
         if let Some(kept) = self.kept.iter_mut().find(|kept| kept.key == key) {
-            kept.used = self.clock;
-            return Some((kept.texture, kept.size));
+            kept.used = frame;
+            return Some((kept.texture, kept.tone));
         }
         let gl = painter.gl();
         let font = painter.texture(egui::TextureId::default())?;
@@ -214,15 +278,22 @@ impl Programs {
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.use_program(Some(self.text));
-            let at = |name: &str| gl.get_uniform_location(self.text, name);
-            gl.uniform_1_f32(at("u_scale").as_ref(), scale);
-            gl.uniform_2_f32(at("u_min").as_ref(), min.x, min.y);
-            gl.uniform_2_f32(at("u_size").as_ref(), size[0] as f32, size[1] as f32);
-            gl.uniform_1_i32(at("u_font").as_ref(), 0);
+            let [scale_at, min_at, size_at, font_at] = &self.text_at;
+            gl.uniform_1_f32(scale_at.as_ref(), scale);
+            let [x, y] = min.map(|at| at as f32 / scale);
+            gl.uniform_2_f32(min_at.as_ref(), x, y);
+            gl.uniform_2_f32(size_at.as_ref(), size[0] as f32, size[1] as f32);
+            gl.uniform_1_i32(font_at.as_ref(), 0);
             gl.bind_texture(glow::TEXTURE_2D, Some(font));
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            let vertices = letters(text, zoom);
+            let mut vertices = letters(text);
+            let tone = tone(&vertices);
+            if tone.is_some() {
+                for vertex in &mut vertices {
+                    vertex[4..].fill(1.0);
+                }
+            }
             let bytes: Vec<u8> = vertices
                 .iter()
                 .flatten()
@@ -233,17 +304,18 @@ impl Programs {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
             gl.disable(glow::BLEND);
-            let (halvings, mut left_over) = plan(sigma * scale, size);
+            let (halvings, mut left_over) = plan(sigma, size);
             if halvings > 0 {
                 // Stretched back smoothly, it blurs by a sixth of a texel squared more.
                 left_over = (left_over * left_over - 1.0 / 6.0).max(0.0).sqrt();
             }
             let (soft, soft_size) = self.blur.gaussian(gl, sharp, size, (halvings, left_over))?;
 
-            // Kept in a texture of its own, the oldest one's when all are taken.
-            let oldest = (self.kept.len() >= KEPT)
-                .then(|| (0..self.kept.len()).min_by_key(|i| self.kept[*i].used))
-                .flatten();
+            // Kept in the texture of one no longer drawn, or in one of its own:
+            // the driver sets memory aside for each, however small.
+            let oldest = (0..self.kept.len())
+                .min_by_key(|i| self.kept[*i].used)
+                .filter(|i| self.kept[*i].used + 1 < frame || self.kept.len() >= KEPT);
             let texture = match oldest {
                 Some(at) => self.kept.swap_remove(at).texture,
                 None => gl.create_texture().ok()?,
@@ -259,14 +331,19 @@ impl Programs {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
             }
             let [width, height] = soft_size;
-            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8, 0, 0, width, height, 0);
+            let holds = if tone.is_some() {
+                glow::R8
+            } else {
+                glow::RGBA8
+            };
+            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, holds, 0, 0, width, height, 0);
             self.kept.push(Kept {
                 key,
                 texture,
-                size: soft_size,
-                used: self.clock,
+                tone,
+                used: frame,
             });
-            Some((texture, soft_size))
+            Some((texture, tone))
         }
     }
 }
@@ -275,10 +352,9 @@ unsafe fn draw(
     info: &egui::PaintCallbackInfo,
     painter: &egui_glow::Painter,
     text: &TextShape,
-    bounds: Rect,
     zoom: f32,
-    sigma: f32,
-    opacity: f32,
+    (sigma, opacity): (f32, f32),
+    frame: u64,
 ) {
     let gl = painter.gl();
     let Ok(mut all) = GPU.lock() else {
@@ -286,17 +362,29 @@ unsafe fn draw(
     };
     let scale = info.pixels_per_point;
     let [screen_w, screen_h] = info.screen_size_px.map(|v| v as f32);
-    let size = [bounds.width(), bounds.height()].map(|side| (side * scale).ceil() as i32 + 1);
-    let [width, height] = size.map(|v| v as f32);
-    // y up, as OpenGL counts, and whole pixels as egui puts text.
-    let left = (info.viewport.left() * scale).round();
-    let bottom = screen_h - (info.viewport.top() * scale).round() - height;
+    let (blurs, part) = between(sigma * scale);
+    let boxes = blurs.map(|blur| room(text, blur, scale));
+    let [(less_min, less_size), (min, size)] = boxes;
+    // The smaller box in parts of the larger, y up: its room is as much smaller
+    // on every side.
+    let inset = (less_min[0] - min[0]) as f32;
+    let [less_w, less_h] = less_size.map(|v| v as f32);
+    let fit = [
+        size[0] as f32 / less_w,
+        size[1] as f32 / less_h,
+        inset / less_w,
+        inset / less_h,
+    ];
+    let [width, height] = size.map(|v| v as f32 * zoom);
+    // y up, as OpenGL counts, and the text from a whole pixel as egui puts it.
+    let left = (text.pos.x * scale).round() + min[0] as f32 * zoom;
+    let bottom = screen_h - (text.pos.y * scale).round() - min[1] as f32 * zoom - height;
     unsafe {
         let Some(gpu) = all.get_or_insert_with(gl, || Programs::new(gl)).as_mut() else {
             return;
         };
-        let soft = gpu.blurred(painter, (text, zoom, sigma, scale), bounds.min, size);
-        let Some((texture, soft_size)) = soft else {
+        let mut soft = |i: usize| gpu.blurred(painter, (text, blurs[i], scale), boxes[i], frame);
+        let (Some((less, _)), Some((more, tone))) = (soft(0), soft(1)) else {
             return super::backdrop::restore(gl);
         };
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -319,26 +407,36 @@ unsafe fn draw(
         );
         gl.use_program(Some(gpu.lay));
         gl.bind_vertex_array(Some(gpu.vao));
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        let at = |name: &str| gl.get_uniform_location(gpu.lay, name);
+        let [
+            quad_at,
+            less_at,
+            more_at,
+            part_at,
+            fit_at,
+            region_at,
+            opacity_at,
+            tone_at,
+        ] = &gpu.lay_at;
+        for (unit, at, texture) in [(1, more_at, more), (0, less_at, less)] {
+            gl.active_texture(glow::TEXTURE0 + unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.uniform_1_i32(at.as_ref(), unit as i32);
+        }
         let x = |px: f32| px / screen_w * 2.0 - 1.0;
         let y = |px: f32| px / screen_h * 2.0 - 1.0;
         gl.uniform_4_f32(
-            at("u_quad").as_ref(),
+            quad_at.as_ref(),
             x(left),
             y(bottom),
             x(left + width),
             y(bottom + height),
         );
-        gl.uniform_1_i32(at("u_tex").as_ref(), 0);
-        gl.uniform_2_f32(
-            at("u_src_size").as_ref(),
-            soft_size[0] as f32,
-            soft_size[1] as f32,
-        );
-        gl.uniform_4_f32(at("u_region").as_ref(), left, bottom, width, height);
-        gl.uniform_1_f32(at("u_opacity").as_ref(), opacity.min(1.0));
+        gl.uniform_1_f32(part_at.as_ref(), part);
+        gl.uniform_4_f32(fit_at.as_ref(), fit[0], fit[1], fit[2], fit[3]);
+        gl.uniform_4_f32(region_at.as_ref(), left, bottom, width, height);
+        gl.uniform_1_f32(opacity_at.as_ref(), opacity.min(1.0));
+        let [r, g, b, a] = tone.unwrap_or_default();
+        gl.uniform_4_f32(tone_at.as_ref(), r, g, b, a);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         super::backdrop::restore(gl);
     }
@@ -362,29 +460,56 @@ mod tests {
         });
         output.textures_delta.clear();
         let text = text.unwrap();
-        let vertices = letters(&text, 2.0);
+        let vertices = letters(&text);
         assert_eq!(vertices.len() % 6, 0);
         assert!(vertices.len() >= 18, "two triangles a letter");
         assert_eq!(vertices[0][4..], [1.0, 0.0, 0.0, 1.0], "its own colour");
-        let bounds = text.galley.mesh_bounds * 2.0;
+        assert_eq!(tone(&vertices), Some([1.0, 0.0, 0.0, 1.0]));
+        let mut two = vertices.clone();
+        two[3][5] = 0.5;
+        assert_eq!(tone(&two), None, "each letter keeps its colour");
+        let bounds = text.galley.mesh_bounds;
         for vertex in &vertices {
             let pos = egui::pos2(vertex[0], vertex[1]);
             assert!(bounds.expand(0.01).contains(pos), "{pos}");
         }
 
         let _on = super::super::backdrop::force(true);
-        let soft = shape(&text, 2.0, 5.0, 0.5).unwrap();
-        let around = bounds.translate(text.pos.to_vec2()).expand(15.0);
+        let soft = shape(&text, 2.0, 5.0, 0.5, 1).unwrap();
+        let around = (bounds.expand(15.0) * 2.0).translate(text.pos.to_vec2());
         assert!(soft.visual_bounding_rect().contains_rect(around));
-        assert!(shape(&text, 1.0, 5.0, 0.0).is_none());
+        assert!(shape(&text, 1.0, 5.0, 0.0, 1).is_none());
+
+        let (less, more) = (room(&text, 2.0, 1.5), room(&text, 2.8, 1.5));
+        for side in 0..2 {
+            let inset = less.0[side] - more.0[side];
+            assert!(inset > 0, "each blur has its own room");
+            assert_eq!(more.1[side] - less.1[side], 2 * inset, "on every side");
+        }
 
         let mut moved = text.clone();
         moved.pos += egui::vec2(3.0, 40.0);
-        assert_eq!(key(&text, 1.0, 5.0), key(&moved, 1.0, 5.0), "kept");
+        assert_eq!(key(&text, 5.0), key(&moved, 5.0), "kept");
         moved.fallback_color = Color32::BLUE;
-        assert_ne!(key(&text, 1.0, 5.0), key(&moved, 1.0, 5.0));
-        assert_ne!(key(&text, 1.0, 5.0), key(&text, 1.0, 4.0));
+        assert_ne!(key(&text, 5.0), key(&moved, 5.0));
+        assert_ne!(key(&text, 5.0), key(&text, 4.0));
         let _off = super::super::backdrop::force(false);
-        assert!(shape(&text, 1.0, 5.0, 0.5).is_none());
+        assert!(shape(&text, 1.0, 5.0, 0.5, 1).is_none());
+    }
+    #[test]
+    fn a_changing_blur_runs_through_few_kept_ones() {
+        let mut kept = std::collections::BTreeSet::new();
+        for step in 1..=300 {
+            let sigma = step as f32 * 0.01;
+            let (blurs, part) = between(sigma);
+            assert!((0.0..=1.0).contains(&part), "{sigma}: {part}");
+            let [less, more] = blurs.map(|blur| blur * blur);
+            assert!((less + (more - less) * part - sigma * sigma).abs() < 1e-4);
+            assert!(blurs[1] <= sigma * std::f32::consts::SQRT_2 * 1.0001);
+            if sigma >= 0.5 {
+                kept.extend(blurs.map(f32::to_bits));
+            }
+        }
+        assert!(kept.len() <= 7, "{}", kept.len());
     }
 }

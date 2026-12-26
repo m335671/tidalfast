@@ -264,6 +264,7 @@ pub struct Styles {
     /// The buttons that are on.
     pressed: BTreeSet<(String, String)>,
     buttons: Vec<ShownButton>,
+    names_lyrics: bool,
 }
 
 /// What a `when` can hold: the app's [`STATES`], the parts under the
@@ -357,10 +358,20 @@ impl Styles {
             self.buttons = manifests()
                 .flat_map(|(id, manifest)| buttons(id, manifest, settings, &states))
                 .collect();
+            // A part, or a condition on one, whatever holds now.
+            self.names_lyrics = manifests().flat_map(|(_, m)| &m.styles).any(|rule| {
+                let when = rule.when.iter().flat_map(Names::iter);
+                rule.part.iter().chain(when).any(fits_lyrics)
+            });
             let serials = on().map(|(_, found)| found.serial).collect();
             self.made_from = Some((serials, settings.clone(), states));
         }
         self.overlay.clone()
+    }
+
+    /// Whether a style is for the lyrics or their lines, or depends on them.
+    pub fn names_lyrics(&self) -> bool {
+        self.names_lyrics
     }
 
     /// The buttons to show, in the mods' order.
@@ -373,6 +384,17 @@ impl Styles {
         if !self.pressed.remove(button) {
             self.pressed.insert(button.clone());
         }
+    }
+}
+
+/// Whether the part `name`, or the one the pointer is over in the condition
+/// `name`, can be the lyrics or one of their lines.
+fn fits_lyrics(name: &str) -> bool {
+    let part = name.trim_start_matches('!');
+    let part = part.strip_prefix(HOVER).unwrap_or(part);
+    match part.split_once('*') {
+        Some((start, _)) => start.starts_with("lyric") || "lyric".starts_with(start),
+        None => part.starts_with("lyric"),
     }
 }
 
@@ -497,6 +519,16 @@ mod tests {
         match &mods[0].found {
             Ok(_) => Ok(mods),
             Err(error) => Err(error.clone()),
+        }
+    }
+
+    #[test]
+    fn only_styles_of_the_lyrics_name_them() {
+        for name in ["lyrics", "lyric:3", "lyric:*", "*", "!@hover:lyrics", "l*"] {
+            assert!(fits_lyrics(name), "{name}");
+        }
+        for name in ["now-playing-tab:lyrics", "cover", "card-*", "@playing"] {
+            assert!(!fits_lyrics(name), "{name}");
         }
     }
 
