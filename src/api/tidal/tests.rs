@@ -1549,3 +1549,44 @@ async fn playback_info_does_not_wait_behind_full_background_limiter() {
         .unwrap();
     assert_eq!(stream.urls, vec!["https://cdn.example/1.flac"]);
 }
+
+/// TIDAL refusing Studio's own page leaves the profile and the streams, which
+/// have requests of their own, on it; only an account with neither fails.
+#[tokio::test]
+async fn studio_shows_the_profile_and_streams_without_its_home_page() {
+    let refused = || reply("404 Not Found", "", r#"{"errors":[{"status":"404"}]}"#);
+    let (base, seen) = script(vec![
+        refused(),
+        refused(),
+        reply("200 OK", "", r#"{"data":[]}"#),
+        reply(
+            "200 OK",
+            "",
+            r##"{"data":{"id":"7","type":"artists","attributes":{"name":"Me","handle":"me","numberOfFollowers":2,"numberOfFollowing":47,"backgroundColor":"#705c48"}}}"##,
+        ),
+        reply(
+            "200 OK",
+            "",
+            r#"{"data":[{"id":"s","type":"artistStreamsStatistics","attributes":{"windowPeriod":"P28D","plays":{"value":211},"series":{"points":[{"date":"2026-12-25","plays":5},{"date":"2026-12-26","plays":14}]}}}]}"#,
+        ),
+    ])
+    .await;
+    let home = client(&base, refresher())
+        .studio_home(1, Some(7))
+        .await
+        .unwrap();
+    assert_eq!((home.followers, home.following), (2, 47));
+    assert_eq!(home.handle.as_deref(), Some("me"));
+    assert_eq!(home.background_color.as_deref(), Some("#705c48"));
+    assert_eq!(home.streams_28d, 211);
+    assert_eq!(home.streams_28d_series.len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 5);
+
+    let (base, _) = script(vec![refused(), refused(), refused(), refused()]).await;
+    assert!(
+        client(&base, refresher())
+            .studio_home(1, None)
+            .await
+            .is_err()
+    );
+}

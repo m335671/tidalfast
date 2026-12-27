@@ -477,6 +477,16 @@ impl App {
 
     pub(super) fn handle_studio_response(&mut self, response: StudioResponse) {
         match response {
+            StudioResponse::Profile(Ok(mut profile)) if self.studio.home.get().is_some() => {
+                // A profile says nothing of the uploads and the streams.
+                if let Some(home) = self.studio.home.get() {
+                    profile.upload_album_count = home.upload_album_count;
+                    profile.upload_preview_covers = home.upload_preview_covers.clone();
+                    profile.streams_28d = home.streams_28d;
+                    profile.streams_28d_series = home.streams_28d_series.clone();
+                }
+                self.handle_studio_response(StudioResponse::Home(Ok(profile)));
+            }
             StudioResponse::Home(result) | StudioResponse::Profile(result) => match result {
                 Ok(home) => {
                     let artist_id = home.artist_id;

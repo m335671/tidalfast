@@ -246,7 +246,16 @@ fn profile_card(app: &mut App, ui: &mut egui::Ui, width: f32, home: Option<&Stud
         let sub_galley =
             widgets::ellipsized(ui, &subtitle, theme::regular(13.0), secondary, text_w, 1);
         let sub_y = rect.bottom() - CARD_PAD - sub_galley.size().y;
-        let name_y = sub_y - 4.0 - name_galley.size().y;
+        let handle_galley = home.and_then(|h| h.handle.as_deref()).map(|handle| {
+            let handle = format!("@{}", handle.trim_start_matches('@'));
+            widgets::ellipsized(ui, &handle, theme::regular(13.0), secondary, text_w, 1)
+        });
+        let handle_y = sub_y - handle_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
+        let name_y = handle_y - 4.0 - name_galley.size().y;
+        if let Some(handle) = handle_galley {
+            ui.painter()
+                .galley(pos2(rect.left() + CARD_PAD, handle_y), handle, secondary);
+        }
         ui.painter()
             .galley(pos2(rect.left() + CARD_PAD, name_y), name_galley, fg);
         ui.painter()
