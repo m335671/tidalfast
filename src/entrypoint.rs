@@ -732,8 +732,7 @@ pub(crate) fn run() -> eframe::Result<()> {
             None => options,
         };
         let options = profile_options(options);
-        let options =
-            plugin_window_options(options, lease.peek(|app| app.settings.plugins.luna_enabled));
+        let options = plugin_window_options(options, lease.peek(|app| app.luna_on()));
         #[cfg(feature = "demo")]
         let options = match dev_window_position() {
             Some(position) => dev_window_options(options, position),

@@ -8,7 +8,9 @@ A native mod changes how Tidalfast looks. It is a folder holding a `mod.json`:
 [styles](#styles) for the app's parts, written as in CSS, and, for those who want
 them, shaders drawn by the graphics card. A mod holds
 no program: it cannot read files, use the network or reach your sign-in. It is
-not a [TidaLuna plugin](luna-plugins.md), and neither needs the other.
+not a [TidaLuna plugin](luna-plugins.md), and neither needs the other. Only one of
+the two runs at a time: while a mod is on, TidaLuna is greyed out and stopped, and
+it comes back as it was once no mod is.
 
 There are two ways to add one in **Settings > Mods**:
 
@@ -95,7 +97,7 @@ look), and the quality this computer plays: `@quality-low`, `@quality-high`,
 written as in CSS: `opacity 0.4s ease-in-out`. It moves colours and `opacity`, and
 the `height` of `scrubber-bar`.
 
-Later styles win over earlier ones, and a TidaLuna theme wins over a mod. Several
+Later styles win over earlier ones. Several
 mods can style the app at once. A property Tidalfast does not know is refused with its name; one it
 knows may still do nothing on a part that has no use for it. Pictures
 (`url()`) and `animation` are not supported.
@@ -138,8 +140,8 @@ The shader is a GLSL fragment shader without `#version`, written for both GLSL
 
 With `everywhere`, the same backdrop also lies behind the pages, the sidebar and
 the title bar, which let it show, while a song is loaded. It runs on from one to
-the other. This is for Tidalfast's dark look only: the light look and TidaLuna
-themes keep their own colours. The whole window is then drawn up to 30 times a
+the other. This is for Tidalfast's dark look only: the light look keeps its own
+colours. The whole window is then drawn up to 30 times a
 second while a song plays, which costs more than a still page. With `pauses` off
 it goes on while the song is paused.
 

@@ -10279,12 +10279,16 @@ impl App {
     /// logged (its query can carry a sign-in code). The window comes forward
     /// so the user lands back in the app. Without Luna the link is dropped.
     pub fn deliver_plugin_link(&mut self, url: String) {
+        let luna_on = self.luna_on();
         if plugins::is_luna_store_install_link(&url) {
             match plugins::parse_luna_store_install_url(&url) {
                 Some(install_url) => {
-                    if self.settings.plugins.luna_enabled {
+                    if luna_on {
                         self.pending_plugin_install_confirm = Some(install_url);
                         self.open(Page::Plugins);
+                    } else if self.settings.plugins.luna_enabled {
+                        self.toast(crate::mods::luna_note(self.locale));
+                        self.open(Page::Settings);
                     } else {
                         self.toast(gettext(
                             self.locale,
@@ -10300,12 +10304,12 @@ impl App {
             self.actions.push(Action::ShowWindow);
             return;
         }
-        if plugins::is_luna_store_path(&url) && self.settings.plugins.luna_enabled {
+        if plugins::is_luna_store_path(&url) && luna_on {
             self.open(Page::Plugins);
         }
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
-        } else if self.settings.plugins.luna_enabled {
+        } else if luna_on {
             if self.pending_plugin_links.len() >= 16 {
                 self.pending_plugin_links.remove(0);
             }
@@ -25845,6 +25849,34 @@ mod tests {
         );
         app.local_ready = true;
         app
+    }
+
+    /// While a native mod is on TidaLuna stays off, its own switch untouched.
+    #[test]
+    fn a_native_mod_that_is_on_keeps_luna_off() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let dir = app.dirs.mods_dir();
+        for (id, text) in [("fine", r#"{"api": 1, "name": "x"}"#), ("broken", "{")] {
+            std::fs::create_dir_all(dir.join(id)).unwrap();
+            std::fs::write(dir.join(id).join("mod.json"), text).unwrap();
+        }
+        app.apply(Action::ReloadMods, &ctx);
+        app.settings.plugins.luna_enabled = true;
+        for id in ["broken", "gone"] {
+            app.settings.mods.enabled.insert(id.into());
+        }
+        assert!(app.luna_on(), "neither draws anything");
+
+        app.settings.mods.set_enabled(&app.mods, "fine", true);
+        assert!(!app.luna_on());
+        assert!(app.settings.plugins.luna_enabled);
+        app.deliver_plugin_link("tidaluna://auth?code=drop".into());
+        assert!(app.pending_plugin_links.is_empty());
+
+        app.settings.mods.set_enabled(&app.mods, "fine", false);
+        assert!(app.luna_on());
+        app.backend.shutdown();
     }
 
     /// Remove deletes a mod installed from a link and forgets it; one put in

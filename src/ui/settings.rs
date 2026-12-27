@@ -3736,12 +3736,17 @@ fn draw_preferences_section(app: &mut App, ui: &mut egui::Ui, state: &mut Settin
         )
         .when(cfg!(target_os = "macos")),
     ];
+    let luna_blocked = app.settings.mods.any_on(&app.mods);
     let card2_rows = [RowText::new(
         enable_luna.clone(),
-        gettext(
-            locale,
-            "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off unloads them and keeps them installed.",
-        ),
+        if luna_blocked {
+            crate::mods::luna_note(locale)
+        } else {
+            gettext(
+                locale,
+                "Run TidaLuna plugins inside Tidalfast. Off by default; turning it off unloads them and keeps them installed.",
+            )
+        },
     )];
     let card3_rows = [
         RowText::new("Terms & Conditions", ""),
@@ -3833,6 +3838,14 @@ fn draw_preferences_section(app: &mut App, ui: &mut egui::Ui, state: &mut Settin
             widgets::setting_card_fill(&palette),
             gap,
             |ui| {
+                if luna_blocked {
+                    ui.add_enabled_ui(false, |ui| {
+                        filtered_row(ui, &palette, needle, preferences, &card2_rows[0], |ui| {
+                            widgets::switch(ui, &palette, &enable_luna, &mut false);
+                        });
+                    });
+                    return;
+                }
                 filtered_row(ui, &palette, needle, preferences, &card2_rows[0], |ui| {
                     if widgets::switch(
                         ui,

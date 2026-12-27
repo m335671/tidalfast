@@ -362,6 +362,14 @@ pub struct Found {
     pub found: Result<Mod, String>,
 }
 
+/// Said where TidaLuna is greyed out (`App::luna_on`).
+pub fn luna_note(locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+    crate::i18n::gettext(
+        locale,
+        "Off while a native mod is on. Turn your mods off in Settings > Mods to use TidaLuna plugins.",
+    )
+}
+
 /// The mods in `dir`, by folder name. A missing folder holds none.
 pub fn scan(dir: &Path) -> Vec<Found> {
     let mut mods: Vec<Found> = std::fs::read_dir(dir)
@@ -561,6 +569,12 @@ impl ModSettings {
 
     /// Turns mod `id` on or off. One mod draws a part of the app, so turning
     /// one on turns off any other that draws a part it does.
+    /// Whether one of `mods` is on, a broken one aside.
+    pub fn any_on(&self, mods: &[Found]) -> bool {
+        mods.iter()
+            .any(|entry| entry.found.is_ok() && self.enabled.contains(&entry.id))
+    }
+
     pub fn set_enabled(&mut self, mods: &[Found], id: &str, on: bool) {
         if !on {
             self.enabled.remove(id);

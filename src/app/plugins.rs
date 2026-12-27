@@ -971,10 +971,17 @@ impl App {
         self.plugins.gate_cleared = false;
     }
 
+    /// Whether TidaLuna is to run: turned on, and no native mod is. The two
+    /// change the same parts of the app, so only one does at a time; the
+    /// switch keeps its place for when the mods are off again.
+    pub fn luna_on(&self) -> bool {
+        self.settings.plugins.luna_enabled && !self.settings.mods.any_on(&self.mods)
+    }
+
     /// The plugins' work for this frame.
     pub(super) fn plugins_tick(&mut self, ctx: &egui::Context) {
         // Luna on or off follows the master switch.
-        let wanted = (self.settings.plugins.luna_enabled && !self.offline) || demo_luna().is_some();
+        let wanted = (self.luna_on() && !self.offline) || demo_luna().is_some();
         // In TIDAL plugins load after the sign-in: they read the account
         // (`session.userId`) as they start. Hold Luna until the account is
         // known, or for 15 s when TIDAL does not answer.

@@ -209,6 +209,10 @@ fn page(app: &mut App, ui: &mut Ui) {
         super::plugin_dom::page_title(ui, &title, response.rect, true);
     });
     ui.add_space(24.0);
+    if app.settings.plugins.luna_enabled && !app.luna_on() && app.plugins.luna.is_none() {
+        note(ui, &crate::mods::luna_note(app.locale), palette.secondary);
+        return;
+    }
     if !app.settings.plugins.luna_enabled && app.plugins.luna.is_none() {
         note(
             ui,

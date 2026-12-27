@@ -941,16 +941,17 @@ fn account_menu(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::Open(Page::MyActivity));
     }
+    let luna_on = app.luna_on();
     if app.settings.plugins.luna_enabled
         && super::widgets::menu_row_tinted(
             ui,
             &palette,
             None,
             "TidaLuna plugins",
-            true,
+            luna_on,
             false,
             true,
-            Some(LUNA_COLOR),
+            luna_on.then_some(LUNA_COLOR),
         )
         .1
     {

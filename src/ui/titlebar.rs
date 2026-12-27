@@ -214,6 +214,7 @@ fn menu_button(app: &mut App, ui: &mut egui::Ui, bar_palette: &Palette, menu_pal
 fn menu_contents(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let locale = app.locale;
     let signed_in = app.user.is_some();
+    let luna_on = app.luna_on();
     let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
         if widgets::menu_item(ui, palette, None, label) {
             app.actions.push(action);
@@ -290,7 +291,12 @@ fn menu_contents(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     });
     if signed_in && app.settings.plugins.luna_enabled {
         widgets::menu_separator(ui, palette);
-        pick(ui, &gettext(locale, "Plugins"), Action::Open(Page::Plugins));
+        let label = gettext(locale, "Plugins");
+        if luna_on {
+            pick(ui, &label, Action::Open(Page::Plugins));
+        } else {
+            widgets::menu_row_tinted(ui, palette, None, &label, false, false, false, None);
+        }
     }
 }
 
