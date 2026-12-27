@@ -575,6 +575,7 @@ impl TidalClient {
             .query("filter[subject]", subject)
             .query("deviceType", "DESKTOP")
             .query("systemType", "DESKTOP")
+            .query("clientVersion", super::CLIENT_VERSION)
             .query("locale", "en-us")
             .query("include", include)
     }
@@ -584,10 +585,14 @@ impl TidalClient {
         // TIDAL does not serve this page to every account or sign-in. The
         // profile and the streams have requests of their own, made below, so
         // its failure is not the page's.
-        let (raw, failed) = match self
-            .get::<Value>(self.studio_home_call(&subject, HOME_INCLUDE))
-            .await
-        {
+        let music = self
+            .studio_home_call(&subject, HOME_MUSIC_INCLUDE)
+            .query("includeLinkage", "subject");
+        let (raw, music) = tokio::join!(
+            self.get::<Value>(self.studio_home_call(&subject, HOME_INCLUDE)),
+            self.get::<Value>(music),
+        );
+        let (raw, failed) = match raw {
             Ok(raw) => (raw, None),
             Err(error) => {
                 log::warn!("Studio's home page did not load: {error}");
@@ -609,10 +614,7 @@ impl TidalClient {
             home.streams_28d = stat.total_streams;
             home.streams_28d_series = stat.series;
         }
-        let mcall = self
-            .studio_home_call(&subject, HOME_MUSIC_INCLUDE)
-            .query("includeLinkage", "subject");
-        if let Ok(music) = self.get::<Value>(mcall).await {
+        if let Ok(music) = music {
             let mdoc = Document::new(&music);
             for e in music["included"].as_array().into_iter().flatten() {
                 if e["type"].as_str() != Some("albums") {
@@ -653,23 +655,29 @@ impl TidalClient {
             && aid != 0
         {
             home.artist_id = aid;
-            match self.studio_profile(aid).await {
+            let streams = async {
+                match home.streams_28d_series.is_empty() {
+                    true => self.artist_insights(aid).await.map(Some),
+                    false => Ok(None),
+                }
+            };
+            let (profile, streams) = tokio::join!(self.studio_profile(aid), streams);
+            match profile {
                 Ok(profile) => merge_artist_profile(&mut home, profile),
                 Err(error) => log::warn!("Studio's profile did not load: {error}"),
             }
-            if home.streams_28d_series.is_empty() {
-                match self.artist_insights(aid).await {
-                    Ok(reports) => {
-                        if let Some(r28) = reports
-                            .into_iter()
-                            .find(|r| r.range == InsightsRange::Days28)
-                        {
-                            home.streams_28d = r28.total_streams;
-                            home.streams_28d_series = r28.series;
-                        }
+            match streams {
+                Ok(reports) => {
+                    if let Some(r28) = reports
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r.range == InsightsRange::Days28)
+                    {
+                        home.streams_28d = r28.total_streams;
+                        home.streams_28d_series = r28.series;
                     }
-                    Err(error) => log::warn!("Studio's streams did not load: {error}"),
                 }
+                Err(error) => log::warn!("Studio's streams did not load: {error}"),
             }
         } else if let Some(error) = failed {
             return Err(error);

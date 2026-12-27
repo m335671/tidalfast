@@ -542,6 +542,8 @@ pub enum StudioAction {
 #[derive(Default)]
 pub struct StudioState {
     pub home: Loadable<StudioHome>,
+    /// When `home` was last asked for.
+    pub home_asked: Option<std::time::Instant>,
     pub insights: Loadable<Vec<InsightsReport>>,
     pub insights_range: InsightsRange,
     pub profile_tab: ProfileTab,

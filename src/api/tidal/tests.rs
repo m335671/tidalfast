@@ -1554,39 +1554,52 @@ async fn playback_info_does_not_wait_behind_full_background_limiter() {
 /// have requests of their own, on it; only an account with neither fails.
 #[tokio::test]
 async fn studio_shows_the_profile_and_streams_without_its_home_page() {
-    let refused = || reply("404 Not Found", "", r#"{"errors":[{"status":"404"}]}"#);
-    let (base, seen) = script(vec![
-        refused(),
-        refused(),
-        reply("200 OK", "", r#"{"data":[]}"#),
-        reply(
-            "200 OK",
-            "",
-            r##"{"data":{"id":"7","type":"artists","attributes":{"name":"Me","handle":"me","numberOfFollowers":2,"numberOfFollowing":47,"backgroundColor":"#705c48"}}}"##,
-        ),
-        reply(
-            "200 OK",
-            "",
-            r#"{"data":[{"id":"s","type":"artistStreamsStatistics","attributes":{"windowPeriod":"P28D","plays":{"value":211},"series":{"points":[{"date":"2026-12-25","plays":5},{"date":"2026-12-26","plays":14}]}}}]}"#,
-        ),
-    ])
-    .await;
-    let home = client(&base, refresher())
-        .studio_home(1, Some(7))
-        .await
-        .unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    // Requests go out together, so each is answered by its path.
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16 * 1024];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let head = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let body = if head.starts_with("GET /artists/7") {
+                r##"{"data":{"id":"7","type":"artists","attributes":{"name":"Me","handle":"me","numberOfFollowers":2,"numberOfFollowing":47,"backgroundColor":"#705c48"}}}"##
+            } else if head.starts_with("GET /artistStreamsStatistics") {
+                r#"{"data":[{"id":"s","type":"artistStreamsStatistics","attributes":{"windowPeriod":"P28D","plays":{"value":211},"series":{"points":[{"date":"2026-12-25","plays":5},{"date":"2026-12-26","plays":14}]}}}]}"#
+            } else {
+                ""
+            };
+            let answer = match body {
+                "" => reply("404 Not Found", "", r#"{"errors":[{"status":"404"}]}"#),
+                body => reply("200 OK", "", body),
+            };
+            log.lock().unwrap().push(head);
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    let client = client(&base, refresher());
+    let home = client.studio_home(1, Some(7)).await.unwrap();
     assert_eq!((home.followers, home.following), (2, 47));
     assert_eq!(home.handle.as_deref(), Some("me"));
     assert_eq!(home.background_color.as_deref(), Some("#705c48"));
     assert_eq!(home.streams_28d, 211);
     assert_eq!(home.streams_28d_series.len(), 2);
-    assert_eq!(seen.lock().unwrap().len(), 5);
-
-    let (base, _) = script(vec![refused(), refused(), refused(), refused()]).await;
+    let pages: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|head| head.starts_with("GET /dynamicPages"))
+        .cloned()
+        .collect();
+    assert_eq!(pages.len(), 2);
     assert!(
-        client(&base, refresher())
-            .studio_home(1, None)
-            .await
-            .is_err()
+        pages.iter().all(|head| head.contains("clientVersion=")),
+        "TIDAL requires the client's version"
     );
+    assert!(client.studio_home(1, None).await.is_err());
 }

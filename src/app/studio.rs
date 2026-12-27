@@ -14,6 +14,9 @@ use crate::uploads::{UploadAction, UploadDialog};
 
 static STALE_RECORDINGS_PRUNED: AtomicBool = AtomicBool::new(false);
 
+/// How long Studio's numbers are shown before opening the page reads them again.
+const HOME_FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 impl App {
     fn studio_user_id(&self) -> Option<u64> {
         self.user_id().and_then(|id| id.parse::<u64>().ok())
@@ -33,10 +36,19 @@ impl App {
             return;
         }
         self.ensure_uploads();
-        if self.studio.home.needs_load()
+        // What is shown stays up while a newer answer is read.
+        let old = self.studio.home.get().is_some()
+            && self
+                .studio
+                .home_asked
+                .is_none_or(|at| at.elapsed() > HOME_FRESH);
+        if (old || self.studio.home.needs_load())
             && let Some(user_id) = self.studio_user_id()
         {
-            self.studio.home = Loadable::Loading;
+            if !old {
+                self.studio.home = Loadable::Loading;
+            }
+            self.studio.home_asked = Some(std::time::Instant::now());
             self.backend
                 .api(ApiRequest::Studio(StudioRequest::LoadHome {
                     user_id,
@@ -161,6 +173,13 @@ impl App {
             std::thread::spawn(crate::studio_record::prune_stale_recordings);
         }
         self.cleanup_pending_recordings();
+        // Read once Home is up, so Studio opens with its numbers.
+        if self.studio.home_asked.is_none()
+            && self.home.shelves.get().is_some()
+            && self.studio_user_id().is_some()
+        {
+            self.ensure_studio();
+        }
         let picked = self.studio.media_picking.is_some().then(|| {
             self.studio
                 .media_picked
