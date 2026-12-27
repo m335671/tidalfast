@@ -566,10 +566,8 @@ fn demo_album_shelves(app: &mut App) -> Vec<AlbumShelf> {
     // The pages behind View all hold the same cards in full.
     for entry in &shelves {
         if let Some(path) = &entry.shelf.more {
-            app.shelf_pages.insert(
-                path.clone(),
-                Loadable::Loaded(vec![entry.shelf.clone()].into()),
-            );
+            app.shelf_pages
+                .insert(path.clone(), loaded(vec![entry.shelf.clone()]));
         }
     }
     shelves
@@ -737,6 +735,11 @@ pub fn bench_playlist(app: &mut App, index: usize) -> Page {
     Page::Playlist(id)
 }
 
+/// A page of shelves, as the app keeps one.
+fn loaded(shelves: Vec<Shelf>) -> Loadable<std::sync::Arc<Vec<Shelf>>> {
+    Loadable::Loaded(shelves.into())
+}
+
 /// Populates the offline app with cards for screenshots and UI tests.
 /// My Activity with made-up counts: this month and three before it, the
 /// leader of this month without a picture (TIDAL's microphone disc).
@@ -858,10 +861,8 @@ fn home_feed_tabs(app: &mut App, tracks: &[Track]) {
         },
         albums("Uploads for purchase", vec![purchase; ALBUMS.len()]),
     ];
-    app.home_tabs
-        .insert("editorial".into(), Loadable::Loaded(editorial.into()));
-    app.home_tabs
-        .insert("uploads".into(), Loadable::Loaded(uploads.into()));
+    app.home_tabs.insert("editorial".into(), loaded(editorial));
+    app.home_tabs.insert("uploads".into(), loaded(uploads));
 }
 
 fn activity(app: &mut App) {
@@ -933,6 +934,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 210_000,
                 image: String::new(),
                 album_uri: format!("tidal:album:alb{}", index % ALBUMS.len()),
+                ..Default::default()
             }
         })
         .collect();
@@ -947,6 +949,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 215_000,
                 image: String::new(),
                 album_uri: String::new(),
+                ..Default::default()
             }
         })
         .collect();
@@ -961,6 +964,7 @@ fn activity(app: &mut App) {
                 listened_ms: plays * 220_000,
                 image: String::new(),
                 album_uri: String::new(),
+                ..Default::default()
             }
         })
         .collect();
@@ -1023,6 +1027,7 @@ fn activity(app: &mut App) {
             context_uri: Some(format!("tidal:album:alb{}", index % ALBUMS.len())),
             image: String::new(),
             artist_images: Vec::new(),
+            ..Default::default()
         })
         .collect();
     let local = crate::backend::StatsReport {
@@ -1448,143 +1453,137 @@ pub fn populate(app: &mut App) {
     };
     app.shelf_pages.insert(
         crate::ui::explore::PATH.into(),
-        Loadable::Loaded(
-            vec![
-                // TIDAL 2.47.0's Explore leads with Featured: an album, a TIDAL
-                // Magazine article and a TIDAL page (2026-10-29).
-                Shelf {
-                    title: "Featured".into(),
-                    kind: "FEATURED_PROMOTIONS".into(),
-                    items: vec![ShelfItem::Album(album(0))],
-                    promos: vec![
-                        crate::api::models::Promo {
-                            kicker: "TIDAL EXCLUSIVE: UPLOAD FOR PURCHASE".into(),
-                            title: "Live at the Garden".into(),
-                            text: "\u{2018}Live at the Garden\u{2019} EP".into(),
-                            image: image(310).first().map(|image| image.url.clone()),
-                            item: Some(ShelfItem::Album(album(0))),
-                            link: None,
-                        },
-                        crate::api::models::Promo {
-                            kicker: "TIDAL MAGAZINE".into(),
-                            title: "Behind the live EP".into(),
-                            text: "The story behind the new live EP".into(),
-                            image: image(311).first().map(|image| image.url.clone()),
-                            item: None,
-                            link: Some(crate::api::models::PromoLink::Url(
-                                "https://tidal.com/magazine/article/demo/1-1".into(),
-                            )),
-                        },
-                        crate::api::models::Promo {
-                            kicker: "LISTEN".into(),
-                            title: "Uploads for Purchase".into(),
-                            text: "Support Independent Artists".into(),
-                            image: image(312).first().map(|image| image.url.clone()),
-                            item: None,
-                            link: Some(crate::api::models::PromoLink::Page(
-                                "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into(),
-                            )),
-                        },
+        loaded(vec![
+            // TIDAL 2.47.0's Explore leads with Featured: an album, a TIDAL
+            // Magazine article and a TIDAL page (2026-10-29).
+            Shelf {
+                title: "Featured".into(),
+                kind: "FEATURED_PROMOTIONS".into(),
+                items: vec![ShelfItem::Album(album(0))],
+                promos: vec![
+                    crate::api::models::Promo {
+                        kicker: "TIDAL EXCLUSIVE: UPLOAD FOR PURCHASE".into(),
+                        title: "Live at the Garden".into(),
+                        text: "\u{2018}Live at the Garden\u{2019} EP".into(),
+                        image: image(310).first().map(|image| image.url.clone()),
+                        item: Some(ShelfItem::Album(album(0))),
+                        link: None,
+                    },
+                    crate::api::models::Promo {
+                        kicker: "TIDAL MAGAZINE".into(),
+                        title: "Behind the live EP".into(),
+                        text: "The story behind the new live EP".into(),
+                        image: image(311).first().map(|image| image.url.clone()),
+                        item: None,
+                        link: Some(crate::api::models::PromoLink::Url(
+                            "https://tidal.com/magazine/article/demo/1-1".into(),
+                        )),
+                    },
+                    crate::api::models::Promo {
+                        kicker: "LISTEN".into(),
+                        title: "Uploads for Purchase".into(),
+                        text: "Support Independent Artists".into(),
+                        image: image(312).first().map(|image| image.url.clone()),
+                        item: None,
+                        link: Some(crate::api::models::PromoLink::Page(
+                            "pages/UPLOAD_PAGE_PAYGATED_ALBUMS/view-all?vibe=uploads".into(),
+                        )),
+                    },
+                ],
+                ..Default::default()
+            },
+            cloud(
+                "Genres",
+                links(
+                    &[
+                        "Hip-Hop",
+                        "Pop",
+                        "R&B / Soul",
+                        "Rock / Indie",
+                        "Dance & Electronic",
+                        "Latin",
+                        "Country",
+                        "Jazz",
+                        "Reggae / Dancehall",
+                        "Classical",
+                        "Metal",
+                        "Blues",
+                        "Folk",
                     ],
-                    ..Default::default()
-                },
-                cloud(
-                    "Genres",
-                    links(
-                        &[
-                            "Hip-Hop",
-                            "Pop",
-                            "R&B / Soul",
-                            "Rock / Indie",
-                            "Dance & Electronic",
-                            "Latin",
-                            "Country",
-                            "Jazz",
-                            "Reggae / Dancehall",
-                            "Classical",
-                            "Metal",
-                            "Blues",
-                            "Folk",
-                        ],
-                        "genre",
-                    ),
+                    "genre",
                 ),
-                cloud(
-                    "Moods & Activities",
-                    links(
-                        &[
-                            "For DJs",
-                            "TIDAL Magazine",
-                            "Record Labels",
-                            "Artist Experiences",
-                            "Autumn",
-                            "Sleep",
-                            "Wellness",
-                            "Workout",
-                            "Credits",
-                            "Celebration",
-                            "Party",
-                            "Focus",
-                        ],
-                        "mood",
-                    ),
+            ),
+            cloud(
+                "Moods & Activities",
+                links(
+                    &[
+                        "For DJs",
+                        "TIDAL Magazine",
+                        "Record Labels",
+                        "Artist Experiences",
+                        "Autumn",
+                        "Sleep",
+                        "Wellness",
+                        "Workout",
+                        "Credits",
+                        "Celebration",
+                        "Party",
+                        "Focus",
+                    ],
+                    "mood",
                 ),
-                cloud(
-                    "Decades",
-                    links(
-                        &[
-                            "1950s", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s",
-                        ],
-                        "decade",
-                    ),
+            ),
+            cloud(
+                "Decades",
+                links(
+                    &[
+                        "1950s", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s",
+                    ],
+                    "decade",
                 ),
-                Shelf {
-                    links: links(
-                        &["New", "Top", "Videos", "HiRes", "Clean Content"],
-                        "explore",
-                    ),
-                    ..Default::default()
-                },
-            ]
-            .into(),
-        ),
+            ),
+            Shelf {
+                links: links(
+                    &["New", "Top", "Videos", "HiRes", "Clean Content"],
+                    "explore",
+                ),
+                ..Default::default()
+            },
+        ]),
     );
     app.page_titles
         .insert("pages/genre_hip-hop".into(), "Hip-Hop".into());
     app.shelf_pages.insert(
         "pages/genre_hip-hop".into(),
-        Loadable::Loaded(
-            vec![
-                Shelf {
-                    title: "Playlists".into(),
-                    items: (0..PLAYLISTS.len())
-                        .map(|i| ShelfItem::Playlist(playlist(i)))
-                        .collect(),
-                    more: Some("pages/data/genre-playlists".into()),
-                    ..Default::default()
-                },
-                Shelf {
-                    title: "New Tracks".into(),
-                    items: tracks
-                        .iter()
-                        .take(8)
-                        .cloned()
-                        .map(ShelfItem::Track)
-                        .collect(),
-                    more: Some("pages/data/genre-tracks".into()),
-                    ..Default::default()
-                },
-                Shelf {
-                    title: "New Albums".into(),
-                    items: (0..ALBUMS.len())
-                        .map(|i| ShelfItem::Album(album(i)))
-                        .collect(),
-                    more: Some("pages/data/genre-albums".into()),
-                    ..Default::default()
-                },
-            ]
-            .into(),
-        ),
+        loaded(vec![
+            Shelf {
+                title: "Playlists".into(),
+                items: (0..PLAYLISTS.len())
+                    .map(|i| ShelfItem::Playlist(playlist(i)))
+                    .collect(),
+                more: Some("pages/data/genre-playlists".into()),
+                ..Default::default()
+            },
+            Shelf {
+                title: "New Tracks".into(),
+                items: tracks
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .map(ShelfItem::Track)
+                    .collect(),
+                more: Some("pages/data/genre-tracks".into()),
+                ..Default::default()
+            },
+            Shelf {
+                title: "New Albums".into(),
+                items: (0..ALBUMS.len())
+                    .map(|i| ShelfItem::Album(album(i)))
+                    .collect(),
+                more: Some("pages/data/genre-albums".into()),
+                ..Default::default()
+            },
+        ]),
     );
 
     // Search.
@@ -3166,11 +3165,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {label} row"))
         };
         assert_eq!(
-            row("Music").toggled(),
+            row("Home").toggled(),
             Some(egui::accesskit::Toggled::False),
-            "Music lost its selected class"
+            "Home lost its selected class"
         );
-        let collection = row("Collection").bounds().unwrap();
+        let studio = row("Studio").bounds().unwrap();
         let plugin = output
             .shapes
             .iter()
@@ -3182,10 +3181,10 @@ mod tests {
             })
             .expect("the plugin's row");
         assert!(
-            (f64::from(plugin.top()) - collection.y1).abs() < 1.0,
-            "the plugin row starts at {} and Collection ends at {}",
+            (f64::from(plugin.top()) - studio.y1).abs() < 1.0,
+            "the plugin row starts at {} and Studio ends at {}",
             plugin.top(),
-            collection.y1
+            studio.y1
         );
     }
 
@@ -3639,8 +3638,9 @@ mod tests {
             app.locale = locale;
             accessible_frame(&ctx, &mut app, vec![]);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
-            let music = accessible_node(&tree, &gettext(locale, "Music"), Role::Button);
-            let explore = accessible_node(&tree, &gettext(locale, "Explore"), Role::Button);
+            let home = accessible_node(&tree, &gettext(locale, "Home"), Role::Button);
+            let feed = accessible_node(&tree, &gettext(locale, "Feed"), Role::Button);
+            accessible_node(&tree, &gettext(locale, "Explore"), Role::Button);
             accessible_node(&tree, &gettext(locale, "Create a playlist"), Role::Button);
             accessible_node(&tree, &gettext(locale, "Sort playlists"), Role::Button);
             // The shortcut is named as the platform's keyboard writes it.
@@ -3654,14 +3654,14 @@ mod tests {
             accessible_frame(
                 &ctx,
                 &mut app,
-                vec![accessible_action(music, AccessibleAction::Focus, None)],
+                vec![accessible_action(home, AccessibleAction::Focus, None)],
             );
             let tree = accessible_frame(
                 &ctx,
                 &mut app,
                 vec![keyboard(egui::Key::Tab, egui::Modifiers::NONE)],
             );
-            assert_eq!(tree.focus, explore, "Tab order must survive translation");
+            assert_eq!(tree.focus, feed, "Tab order must survive translation");
             // Focusing Collection opens its flyout, and Enter opens the page.
             accessible_frame(
                 &ctx,
@@ -4529,17 +4529,27 @@ mod tests {
         assert_eq!(
             menu(false),
             [
-                "Profile",
-                // Not in TIDAL's own menu: Tidalfast adds it.
-                "My Activity",
                 "Manage subscription",
                 "Settings",
+                // Not in TIDAL's own menu: Tidalfast adds it.
+                "My Activity",
                 "Help",
                 "Legal",
                 "Log out"
             ]
         );
-        assert_eq!(menu(true).last().map(String::as_str), Some("Luna Settings"));
+        assert_eq!(
+            menu(true),
+            [
+                "Manage subscription",
+                "Settings",
+                "My Activity",
+                "TidaLuna plugins",
+                "Help",
+                "Legal",
+                "Log out"
+            ]
+        );
     }
 
     #[test]
@@ -5040,12 +5050,13 @@ mod tests {
                 .y0
         };
         assert_eq!(top("Settings") - top("Manage subscription"), 42.0);
-        assert_eq!(top("Help") - top("Settings"), 42.0);
+        assert_eq!(top("My Activity") - top("Settings"), 42.0);
+        assert_eq!(top("Help") - top("My Activity"), 42.0);
         // The menu starts at the bar's lower edge (56), its rows 4 inside.
         // On macOS the bar is taller by the traffic lights' row, and the
-        // avatar the menu hangs from sits half of that lower.
+        // control the menu hangs from sits half of that lower.
         assert_eq!(
-            top("Profile"),
+            top("Manage subscription"),
             60.0 + f64::from(crate::theme::titlebar_inset(&ctx)) / 2.0
         );
         app.backend.shutdown();
@@ -5686,6 +5697,89 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A card's menu is built only while it is open: a right-click opens it,
+    /// it stays for the frames after, and a click elsewhere closes it.
+    #[test]
+    fn a_home_cards_menu_opens_stays_and_closes() {
+        fn view(app: &mut App, ui: &mut egui::Ui) {
+            app.frame_ui(ui);
+        }
+        let shown = |ctx: &egui::Context, app: &mut App, events| {
+            view_frame(ctx, app, events, view).iter().any(|(text, _)| {
+                text == "Go to album radio" || text == "Copy link" || text == "Share"
+            })
+        };
+        let (ctx, mut app) = accessible_app("home-card-menu");
+        app.open(Page::Home);
+        view_frame(&ctx, &mut app, vec![], view);
+        // Its name is in the sidebar and among the shortcuts above, too.
+        let card = view_frame(&ctx, &mut app, vec![], view)
+            .iter()
+            .filter(|(text, _)| text == "Sunday morning")
+            .map(|(_, rect)| rect.center())
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the playlist's card")
+            - egui::vec2(0.0, 60.0);
+        assert!(!shown(&ctx, &mut app, vec![]));
+        shown(
+            &ctx,
+            &mut app,
+            pointer_click(card, egui::PointerButton::Secondary),
+        );
+        assert!(shown(&ctx, &mut app, vec![]), "a right-click opens it");
+        assert!(shown(&ctx, &mut app, vec![]), "it stays open");
+        shown(
+            &ctx,
+            &mut app,
+            pointer_click(egui::pos2(700.0, 8.0), egui::PointerButton::Primary),
+        );
+        shown(&ctx, &mut app, vec![]);
+        assert!(
+            !shown(&ctx, &mut app, vec![]),
+            "a click elsewhere closes it"
+        );
+        app.backend.shutdown();
+    }
+
+    /// TIDAL lights the times beside the seek bar while the pointer is on it,
+    /// and shows the time under the pointer above it.
+    #[test]
+    fn the_seek_bar_under_the_pointer_lights_its_times_as_in_tidal() {
+        let (ctx, mut app) = accessible_app("seek-hover");
+        for _ in 0..3 {
+            frame_events(&ctx, &mut app, vec![]);
+        }
+        let bar = ctx
+            .read_response(egui::Id::new("seek-slider"))
+            .expect("a seek bar")
+            .rect;
+        let beside = |ctx: &egui::Context, app: &mut App| -> String {
+            view_frame_sized(ctx, app, vec![], egui::vec2(1280.0, 800.0), |app, ui| {
+                app.frame_ui(ui);
+            })
+            .into_iter()
+            .filter(|(_, rect)| (rect.center().y - bar.center().y).abs() < 8.0)
+            .filter(|(text, rect)| text.contains(':') && rect.right() <= bar.left())
+            .map(|(text, _)| text)
+            .next()
+            .expect("the time played")
+        };
+        let played = beside(&ctx, &mut app);
+        let rest = text_colors(&ctx, &mut app, &played);
+        assert!(!rest.contains(&app.palette.text), "{rest:?}");
+        frame_events(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(bar.center())],
+        );
+        for _ in 0..60 {
+            frame_events(&ctx, &mut app, vec![]);
+        }
+        let lit = text_colors(&ctx, &mut app, &played);
+        assert!(lit.contains(&app.palette.text), "{lit:?}");
+        app.backend.shutdown();
+    }
+
     #[test]
     fn home_tabs_at_rest_are_grey_as_in_tidal() {
         let (ctx, mut app) = accessible_app("home-tab-colours");
@@ -5843,18 +5937,18 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// TIDAL's Hide Uploads tab also hides the sidebar's Upload row.
+    /// In TIDAL 2.49.0, Studio stays in the sidebar when Hide Uploads tab is on.
     #[test]
-    fn hide_uploads_tab_hides_the_sidebar_upload_row_too() {
+    fn hide_uploads_tab_leaves_the_sidebar_studio_row_visible() {
         use egui::accesskit::Role;
         let (ctx, mut app) = accessible_app("hide-upload-row");
         app.open(Page::Home);
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        assert!(has_node(&tree, "Upload", Role::Button));
+        assert!(has_node(&tree, "Studio", Role::Button));
         app.settings.hide_uploads_tab = true;
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        assert!(!has_node(&tree, "Upload", Role::Button));
+        assert!(has_node(&tree, "Studio", Role::Button));
         assert!(has_node(&tree, "Feed", Role::Button));
         app.backend.shutdown();
     }
@@ -5873,7 +5967,7 @@ mod tests {
             "Morning Take",
             "UPLOADING...",
             "Night Drive Sketches",
-            "· 4 TRACKS",
+            "4 TRACKS ·",
             "PUBLIC · 1 TRACK",
         ] {
             assert!(
@@ -6439,9 +6533,10 @@ mod tests {
             };
             let drawn: Vec<_> = [
                 "sidebar-music",
-                "sidebar-explore",
                 "sidebar-feed",
+                "sidebar-explore",
                 "sidebar-collection-menu",
+                "sidebar-studio",
             ]
             .iter()
             .map(|test| found(&keys::sidebar_item(test)).and_then(|n| n.rect))
@@ -6494,11 +6589,11 @@ mod tests {
                 ..DomOverlay::default()
             },
         );
-        assert!(hidden[1].is_none(), "{hidden:?}");
+        assert!(hidden[2].is_none(), "{hidden:?}");
         assert_eq!(
-            hidden[2].map(|r| r[1]),
-            drawn[1].map(|r| r[1]),
-            "Feed moved up"
+            hidden[3].map(|r| r[1]),
+            drawn[2].map(|r| r[1]),
+            "Collection moved up"
         );
         app.backend.shutdown();
     }
@@ -6907,7 +7002,7 @@ mod tests {
             app.settings.art_expanded = cover;
             frame(&ctx, &mut app, size, vec![]);
             let before = frame(&ctx, &mut app, size, vec![]);
-            let (music, _) = bounds(&before, "Music");
+            let (home, _) = bounds(&before, "Home");
             let mut tree = before;
             for _ in 0..4 {
                 frame(&ctx, &mut app, size, wheel(300.0));
@@ -6926,11 +7021,11 @@ mod tests {
                 downloaded <= floor,
                 "{size:?} cover {cover}: Downloaded ends at {downloaded}, past {floor}"
             );
-            let (moved, _) = bounds(&tree, "Music");
+            let (moved, _) = bounds(&tree, "Home");
             assert_eq!(
-                (moved - music).abs() < 0.5,
+                (moved - home).abs() < 0.5,
                 fits,
-                "{size:?} cover {cover}: Music at {music} then {moved}"
+                "{size:?} cover {cover}: Home at {home} then {moved}"
             );
             app.backend.shutdown();
         }
@@ -15054,7 +15149,7 @@ mod tests {
         ctx.data_mut(|data| data.remove::<String>(egui::Id::new("settings-filter")));
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        accessible_node(&tree, &gettext(Locale::Spanish, "Music"), Role::Button);
+        accessible_node(&tree, &gettext(Locale::Spanish, "Home"), Role::Button);
         let id = accessible_node(&tree, &gettext(Locale::Spanish, "Language"), Role::ComboBox);
         let node = &tree
             .nodes
@@ -15068,7 +15163,7 @@ mod tests {
         assert_eq!(app.settings.language, LanguageChoice::System);
         assert_eq!(app.locale, Locale::English, "tests read an English system");
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        accessible_node(&tree, "Music", Role::Button);
+        accessible_node(&tree, "Home", Role::Button);
         app.backend.shutdown();
     }
 
@@ -16008,17 +16103,17 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text == "View and edit your blocked content.")
         );
-        let view = painted
+        let blocked = painted
             .iter()
-            .find(|(text, _)| text == "View")
-            .expect("the View button")
+            .find(|(text, _)| text == "Blocked")
+            .expect("the Blocked row")
             .1
             .center();
         app.actions.clear();
         view_frame(
             &ctx,
             &mut app,
-            pointer_click(view, egui::PointerButton::Primary),
+            pointer_click(blocked, egui::PointerButton::Primary),
             crate::ui::settings::show,
         );
         assert!(
@@ -16778,7 +16873,15 @@ mod tests {
                     egui::Shape::Text(text)
                         if text.galley.job.text == "Somewhere past the county line" =>
                     {
-                        text.galley.job.sections.first().map(|s| s.format.color)
+                        Some(text.override_text_color.unwrap_or_else(|| {
+                            text.galley
+                                .job
+                                .sections
+                                .iter()
+                                .map(|s| s.format.color)
+                                .find(|c| *c != egui::Color32::PLACEHOLDER)
+                                .unwrap_or(text.fallback_color)
+                        }))
                     }
                     _ => None,
                 });

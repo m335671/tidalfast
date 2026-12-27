@@ -28,16 +28,24 @@ const AHEAD: usize = 3;
 const HIDDEN_AFTER: Duration = Duration::from_millis(400);
 /// A decoder this far behind the sound starts again where the sound is.
 const BEHIND_MS: u32 = 1_500;
+/// Backward clock jump past already-decoded frames that triggers a decoder reopen.
+const BACKWARD_REOPEN_MS: u32 = 250;
+
+/// Sentinel `painted` timestamp before the video has ever been drawn.
+const NEVER_PAINTED: u64 = u64::MAX;
 
 struct Shared {
     /// The sound's position, which the picture follows.
     clock: AtomicU32,
-    /// Milliseconds since `epoch` when the video was last painted.
+    /// Milliseconds since `epoch` when the video was last painted, or
+    /// `NEVER_PAINTED` before the first visible paint.
     painted: AtomicU64,
     /// The width painted in pixels, which frames are scaled to.
     target: AtomicU32,
     /// Whether playback is currently advancing.
     playing: AtomicBool,
+    /// Whether the decoder thread is parked waiting for the video to become visible.
+    hidden_wait: AtomicBool,
     stop: AtomicBool,
     frames: Mutex<VecDeque<(u32, Frame)>>,
     room: Condvar,
@@ -47,9 +55,10 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             clock: AtomicU32::new(0),
-            painted: AtomicU64::new(0),
+            painted: AtomicU64::new(NEVER_PAINTED),
             target: AtomicU32::new(0),
             playing: AtomicBool::new(true),
+            hidden_wait: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             frames: Mutex::default(),
             room: Condvar::new(),
@@ -72,8 +81,9 @@ impl Shared {
     }
 
     fn hidden(&self) -> bool {
-        now_ms().saturating_sub(self.painted.load(Ordering::Relaxed))
-            > HIDDEN_AFTER.as_millis() as u64
+        let painted = self.painted.load(Ordering::SeqCst);
+        painted == NEVER_PAINTED
+            || now_ms().saturating_sub(painted) > HIDDEN_AFTER.as_millis() as u64
     }
 }
 
@@ -89,6 +99,9 @@ struct Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Synchronize with `frames` so `wait_while_hidden` cannot observe
+        // `stop == false` right before parking on `room`.
+        let _frames = self.shared.frames();
         self.shared.room.notify_all();
     }
 }
@@ -160,11 +173,15 @@ fn paint_from(
         return false;
     };
     let ctx_id = crate::video_cover::context_id(ui.ctx());
+    let unseen = crate::theme::unseen(ui.ctx());
     if slot
         .as_ref()
         .is_none_or(|player| player.uri != uri || player.ctx_id != ctx_id)
     {
         let shared = Arc::new(Shared::default());
+        if !unseen {
+            shared.painted.store(now_ms(), Ordering::SeqCst);
+        }
         start(
             ui.ctx().clone(),
             Arc::clone(hub),
@@ -184,26 +201,25 @@ fn paint_from(
         return false;
     };
     let shared = &player.shared;
-    let unseen = crate::theme::unseen(ui.ctx());
     let playing = hub.is_playing();
     shared.playing.store(playing, Ordering::Relaxed);
     shared.clock.store(clock_ms, Ordering::Relaxed);
     if !unseen {
-        shared.painted.store(now_ms(), Ordering::Relaxed);
+        shared.painted.store(now_ms(), Ordering::SeqCst);
     }
     let pixels = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
     shared.target.store(pixels.max(16), Ordering::Relaxed);
-    // A seek away from what is showing: let the new frame stand in.
-    if player
-        .shown_ms
-        .is_some_and(|shown| shown.abs_diff(clock_ms) > BEHIND_MS)
-    {
+    // A seek away from what is showing (or backward past the displayed frame):
+    // let the new frame stand in immediately, even while paused.
+    if player.shown_ms.is_some_and(|shown| {
+        shown.abs_diff(clock_ms) > BEHIND_MS || shown > clock_ms.saturating_add(BACKWARD_REOPEN_MS)
+    }) {
         player.shown_ms = None;
     }
     let next_due = {
         let mut frames = shared.frames();
         let count = due(frames.iter().map(|(time, _)| *time), clock_ms);
-        let take = if count == 0 && player.texture.is_none() {
+        let take = if count == 0 && (player.texture.is_none() || player.shown_ms.is_none()) {
             // Nothing due yet: the first frame stands in until it is.
             usize::from(!frames.is_empty())
         } else {
@@ -213,11 +229,14 @@ fn paint_from(
         for _ in 0..take {
             latest = frames.pop_front();
         }
-        if take > 0 {
+        if take > 0 || (!unseen && shared.hidden_wait.load(Ordering::SeqCst)) {
             shared.room.notify_all();
         }
         if let Some((time, frame)) = latest {
             match &mut player.texture {
+                Some(texture) if texture.size() == frame.size => {
+                    texture.set_partial([0, 0], frame, TextureOptions::LINEAR);
+                }
                 Some(texture) => texture.set(frame, TextureOptions::LINEAR),
                 None => {
                     player.texture = Some(ui.ctx().load_texture(
@@ -311,6 +330,8 @@ struct Open {
     decoder: Option<crate::video_cover::Decoder>,
     path: PathBuf,
     next: u64,
+    /// Presentation timestamp of the most recently decoded frame.
+    decoded_ms: Option<u32>,
     /// Latest skipped late frame while catching up to `clock`.
     late: Option<(u32, Frame)>,
 }
@@ -347,6 +368,7 @@ fn open(
             decoder: Some(decoder),
             path,
             next: 0,
+            decoded_ms: None,
             late: None,
         }),
         Err(error) => {
@@ -360,26 +382,55 @@ fn is_stale(clock: u32, first_frame_ms: u32, end_ms: u32) -> bool {
     clock > end_ms.saturating_add(BEHIND_MS) || clock.saturating_add(BEHIND_MS) < first_frame_ms
 }
 
+/// Whether `clock` moved backward past already-decoded frames by more than
+/// normal lookahead (at least [`BACKWARD_REOPEN_MS`]), requiring a segment reopen.
+fn is_backward_jump(clock: u32, decoded_ms: Option<u32>, fps: f64) -> bool {
+    let lookahead_ms = ((AHEAD as f64 + 1.0) * 1000.0 / fps.max(1.0)).ceil() as u32;
+    let margin = BACKWARD_REOPEN_MS.max(lookahead_ms);
+    decoded_ms.is_some_and(|decoded| decoded > clock.saturating_add(margin))
+}
+
+/// Clock to decode against after a cached seek: while the UI still holds the
+/// pre-seek timestamp `stale`, follow `target`; once `shared_clock` changes,
+/// drop the override and track `shared_clock` directly.
+fn effective_clock(shared_clock: u32, seek_override: &mut Option<(u32, u32)>) -> u32 {
+    if let Some((target, stale)) = *seek_override {
+        if shared_clock != stale {
+            *seek_override = None;
+            shared_clock
+        } else {
+            target
+        }
+    } else {
+        shared_clock
+    }
+}
+
+fn resolve_clock(shared_clock: u32, seek_override: Option<(u32, u32)>) -> u32 {
+    match seek_override {
+        Some((target, stale)) if shared_clock == stale => target,
+        _ => shared_clock,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_frame(
     ctx: &egui::Context,
     hub: &VideoHub,
     uri: &str,
     key: Option<(u64, u64)>,
+    seek_override: Option<(u32, u32)>,
     segment: &VideoSegment,
     shared: &Shared,
     at: u32,
     frame: Frame,
 ) -> bool {
     let valid = || {
+        let clock = resolve_clock(shared.clock.load(Ordering::Relaxed), seek_override);
         !shared.stop.load(Ordering::SeqCst)
             && !shared.hidden()
             && hub.info(uri).map(|info| info.key) == key
-            && !is_stale(
-                shared.clock.load(Ordering::Relaxed),
-                segment.first_frame_ms,
-                segment.end_ms,
-            )
+            && !is_stale(clock, segment.first_frame_ms, segment.end_ms)
     };
     let mut frames = shared.frames();
     while frames.len() >= AHEAD && valid() {
@@ -394,10 +445,29 @@ fn push_frame(
     if !valid() {
         return false;
     }
+    let was_empty = frames.is_empty();
+    let clock = resolve_clock(shared.clock.load(Ordering::Relaxed), seek_override);
     frames.push_back((at, frame));
     drop(frames);
-    ctx.request_repaint();
+    // Only request an immediate UI pass when the queue just became non-empty
+    // or the pushed frame is already due; future buffered frames are picked up
+    // by the timer `paint_from` already scheduled.
+    if was_empty || at <= clock {
+        ctx.request_repaint();
+    }
     true
+}
+
+fn wait_while_hidden(shared: &Shared) {
+    let mut frames = shared.frames();
+    shared.hidden_wait.store(true, Ordering::SeqCst);
+    while !shared.stop.load(Ordering::SeqCst) && shared.hidden() {
+        frames = shared
+            .room
+            .wait(frames)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    shared.hidden_wait.store(false, Ordering::SeqCst);
 }
 
 fn run(
@@ -409,13 +479,15 @@ fn run(
 ) {
     let idle = || std::thread::sleep(Duration::from_millis(20));
     let mut key = None;
+    let mut seek_override: Option<(u32, u32)> = None;
     let mut current: Option<Open> = None;
     let mut logged = false;
     while !shared.stop.load(Ordering::SeqCst) {
         if shared.hidden() {
-            // Nothing shows the video: decode nothing.
+            // Nothing shows the video: park without polling until painted again
+            // or stopped.
             current = None;
-            std::thread::sleep(Duration::from_millis(50));
+            wait_while_hidden(shared);
             continue;
         }
         let Some(info) = hub.info(uri) else {
@@ -424,13 +496,16 @@ fn run(
         };
         if key != Some(info.key) {
             key = Some(info.key);
+            let observed = shared.clock.load(Ordering::Relaxed);
+            seek_override = info.seek_ms.map(|target| (target, observed));
             current = None;
             shared.frames().clear();
         }
-        let clock = shared.clock.load(Ordering::Relaxed);
-        let stale = current
-            .as_ref()
-            .is_some_and(|open| is_stale(clock, open.segment.first_frame_ms, open.segment.end_ms));
+        let clock = effective_clock(shared.clock.load(Ordering::Relaxed), &mut seek_override);
+        let stale = current.as_ref().is_some_and(|open| {
+            is_stale(clock, open.segment.first_frame_ms, open.segment.end_ms)
+                || is_backward_jump(clock, open.decoded_ms, open.segment.fps)
+        });
         if stale {
             current = None;
             shared.frames().clear();
@@ -473,8 +548,10 @@ fn run(
                 let at =
                     segment.first_frame_ms + (open_now.next as f64 * 1000.0 / segment.fps) as u32;
                 open_now.next += 1;
+                open_now.decoded_ms = Some(at);
                 let frame_ms = (1000.0 / segment.fps) as u32;
-                let clock = shared.clock.load(Ordering::Relaxed);
+                let clock =
+                    effective_clock(shared.clock.load(Ordering::Relaxed), &mut seek_override);
                 if at + frame_ms < clock {
                     // Late pre-seek or catch-up frame: skip even when the queue
                     // is empty, retaining only the latest frame in case this
@@ -483,7 +560,17 @@ fn run(
                     continue;
                 }
                 open_now.late = None;
-                push_frame(ctx, hub, uri, key, segment, shared, at, frame);
+                push_frame(
+                    ctx,
+                    hub,
+                    uri,
+                    key,
+                    seek_override,
+                    segment,
+                    shared,
+                    at,
+                    frame,
+                );
             }
             Ok(None) => {
                 let index = open_now.segment.index;
@@ -498,7 +585,17 @@ fn run(
                     None => {
                         if let Some((at, frame)) = open_now.late.take() {
                             let segment = &open_now.segment;
-                            push_frame(ctx, hub, uri, key, segment, shared, at, frame);
+                            push_frame(
+                                ctx,
+                                hub,
+                                uri,
+                                key,
+                                seek_override,
+                                segment,
+                                shared,
+                                at,
+                                frame,
+                            );
                         }
                         idle();
                     }
@@ -673,6 +770,7 @@ mod tests {
                 &hub_w,
                 "tidal:video:99",
                 key,
+                None,
                 &seg_w,
                 &shared_w,
                 1_120,
@@ -697,6 +795,7 @@ mod tests {
             &hub,
             "tidal:video:99",
             new_key,
+            None,
             &segment,
             &shared,
             100,
@@ -709,6 +808,7 @@ mod tests {
             &hub,
             "tidal:video:99",
             new_key,
+            None,
             &segment,
             &shared,
             1_000,
@@ -853,5 +953,182 @@ mod tests {
         stop_uri("tidal:video:leave");
         assert!(shared3.stop.load(Ordering::SeqCst));
         assert!(player().lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn push_frame_skips_immediate_repaint_for_buffered_future_frames() {
+        let ctx = egui::Context::default();
+        let hub = Arc::new(VideoHub::default());
+        let _handle = hub.open("tidal:video:repaint");
+        let segment = VideoSegment {
+            index: 0,
+            first_frame_ms: 0,
+            end_ms: 4_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        let key = hub.info("tidal:video:repaint").map(|info| info.key);
+        let shared = Arc::new(Shared::default());
+        shared.painted.store(now_ms(), Ordering::SeqCst);
+        shared.clock.store(1_000, Ordering::Relaxed);
+
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+
+        // Empty queue: pushing a future frame wakes the UI to schedule its timer.
+        let mut first_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                None,
+                &segment,
+                &shared,
+                1_040,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        first_out.textures_delta.clear();
+        assert_eq!(
+            first_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+
+        // Drain any follow-up pass scheduled by the first repaint before
+        // checking the non-empty future-frame push.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+
+        // Non-empty queue with a future frame: no immediate repaint needed.
+        let mut future_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                None,
+                &segment,
+                &shared,
+                1_080,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        future_out.textures_delta.clear();
+        assert!(
+            future_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                > Duration::from_secs(1)
+        );
+
+        // Non-empty queue with a frame already due: wakes immediately.
+        let mut due_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(push_frame(
+                ui.ctx(),
+                &hub,
+                "tidal:video:repaint",
+                key,
+                None,
+                &segment,
+                &shared,
+                1_000,
+                Frame::filled([2, 2], Color32::WHITE),
+            ));
+        });
+        due_out.textures_delta.clear();
+        assert_eq!(
+            due_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn hidden_wait_parks_and_wakes_on_paint_or_stop() {
+        let shared = Arc::new(Shared::default());
+        assert!(shared.hidden());
+        let shared_w = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || wait_while_hidden(&shared_w));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared.hidden_wait.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "waiter did not park");
+            std::thread::yield_now();
+        }
+
+        // Making the video visible and notifying wakes the parked thread.
+        shared.painted.store(now_ms(), Ordering::SeqCst);
+        {
+            let _frames = shared.frames();
+            shared.room.notify_all();
+        }
+        handle.join().unwrap();
+        assert!(!shared.hidden_wait.load(Ordering::SeqCst));
+
+        // Stopping also wakes a parked waiter cleanly.
+        let shared2 = Arc::new(Shared::default());
+        let shared2_w = Arc::clone(&shared2);
+        let handle2 = std::thread::spawn(move || wait_while_hidden(&shared2_w));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shared2.hidden_wait.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "second waiter did not park");
+            std::thread::yield_now();
+        }
+        shared2.stop.store(true, Ordering::SeqCst);
+        {
+            let _frames = shared2.frames();
+            shared2.room.notify_all();
+        }
+        handle2.join().unwrap();
+        assert!(!shared2.hidden_wait.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cached_backward_seek_seeds_effective_clock_and_reopens_past_decoded_frames() {
+        let hub = Arc::new(VideoHub::default());
+        let handle = hub.open("tidal:video:seek-cached");
+        let segment = VideoSegment {
+            index: 2,
+            first_frame_ms: 12_000,
+            end_ms: 18_000,
+            fps: 25.0,
+            bytes: Arc::new(Vec::new()),
+        };
+        handle.push(segment);
+
+        // Cached seek records seek_ms while preserving buffered segments.
+        handle.seek_cached(12_500);
+        let info = hub.info("tidal:video:seek-cached").unwrap();
+        assert_eq!(info.seek_ms, Some(12_500));
+        assert!(hub.segment_at("tidal:video:seek-cached", 12_500).is_some());
+
+        // Decoder wakes before the UI updates shared.clock (still stale at 14_000):
+        // effective_clock returns 12_500 until shared.clock changes.
+        let mut seek_override = info.seek_ms.map(|target| (target, 14_000));
+        assert_eq!(effective_clock(14_000, &mut seek_override), 12_500);
+        assert_eq!(seek_override, Some((12_500, 14_000)));
+        assert_eq!(resolve_clock(14_000, seek_override), 12_500);
+
+        // Once UI updates shared.clock to 12_500, the override clears and tracks live clock.
+        assert_eq!(effective_clock(12_500, &mut seek_override), 12_500);
+        assert_eq!(seek_override, None);
+        assert_eq!(effective_clock(12_540, &mut seek_override), 12_540);
+
+        // Backward clock jump > 250 ms behind already-decoded frames triggers reopen,
+        // while normal 3-frame lookahead does not.
+        assert!(!is_backward_jump(14_000, Some(14_120), 25.0));
+        assert!(!is_backward_jump(14_000, Some(14_300), 10.0));
+        assert!(is_backward_jump(12_500, Some(14_000), 25.0));
+        assert!(is_backward_jump(13_700, Some(14_000), 25.0));
+
+        // Full restart clears seek_ms and segments.
+        handle.restart();
+        let after = hub.info("tidal:video:seek-cached").unwrap();
+        assert_eq!(after.seek_ms, None);
+        assert!(hub.segment_at("tidal:video:seek-cached", 12_500).is_none());
     }
 }

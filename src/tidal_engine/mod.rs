@@ -1038,9 +1038,13 @@ impl Core {
         self.outgoing = None;
         if spec.context_uri.is_none() && spec.uris.is_empty() {
             self.load_play = None;
+            self.stop_sink();
             self.audio.stopped();
             self.update(|state| set(&mut state.error, Some("Nothing to play".into())));
             return;
+        }
+        if !spec.play {
+            self.stop_sink();
         }
         if let Some(repeat) = spec.repeat {
             lock(&self.queue).set_repeat(repeat);
@@ -1255,6 +1259,9 @@ impl Core {
             // not start, and the move waits for the context, in silence.
             log::info!("{uri} waits for its context: moving {steps} from it was asked");
             self.playing = self.load_play.take().unwrap_or(spec.play);
+            if !self.playing {
+                self.stop_sink();
+            }
             let held = !self.playing;
             self.update(|state| {
                 let mut changed = set(&mut state.shuffle, shuffle);
@@ -1369,7 +1376,9 @@ impl Core {
         if !natural {
             self.outgoing = None;
         }
-        if natural && !self.config.gapless && self.outgoing.is_none() {
+        if !play {
+            self.stop_sink();
+        } else if natural && !self.config.gapless && self.outgoing.is_none() {
             self.drain_sink();
         }
         log::info!(
@@ -1730,7 +1739,7 @@ impl Core {
             let raw_ms = stream.position_ms();
             let heard_ms = raw_ms.saturating_sub(delay_ms);
             if heard_ms < raw_ms {
-                stream.seek(heard_ms);
+                stream.rewind(heard_ms);
                 self.audio.reset_processing();
             }
         }
@@ -1782,19 +1791,22 @@ impl Core {
             return;
         }
         if self.current.is_none()
-            && let Some(play) = &mut self.load_play
+            && let Some(play) = self.load_play
         {
             // A load still on its way to its song: Play or Pause decides
             // whether it plays when it starts. The song of the queue it
             // replaces does not start again meanwhile.
-            if *play != want_play {
-                *play = want_play;
+            if play != want_play {
+                self.load_play = Some(want_play);
                 let held = !want_play;
                 log::info!(
                     "{} once the loading song starts",
                     if held { "paused" } else { "playing" }
                 );
                 self.update(|state| set(&mut state.held_paused, held));
+            }
+            if !want_play {
+                self.stop_sink();
             }
             return;
         }
@@ -1804,6 +1816,9 @@ impl Core {
                 self.playing = want_play;
                 let held = !want_play;
                 self.update(|state| set(&mut state.held_paused, held));
+            }
+            if !want_play {
+                self.stop_sink();
             }
             return;
         }
@@ -2099,11 +2114,21 @@ impl Core {
                 return;
             }
         }
+        if let Some(uri) = self.current.as_ref().map(|stream| stream.track.uri.clone()) {
+            let mut state = lock(&self.state);
+            state.track_ended_seq = state.track_ended_seq.wrapping_add(1);
+            if state.track_ended_seq == 0 {
+                state.track_ended_seq = 1;
+            }
+            state.ended_uri = Some(uri);
+        }
         let advance = lock(&self.queue).advance(true);
         match advance {
             Advance::Track(track) => self.start_track(track, 0, true, true),
             Advance::NeedAutoplay => {
-                if !self.wait_for_context(1, true) {
+                if self.wait_for_context(1, true) {
+                    self.report();
+                } else {
                     self.context_ended(true);
                 }
             }
@@ -2457,6 +2482,15 @@ impl Core {
         let Some(old) = self.current.take() else {
             return;
         };
+        let ended_uri = old.track.uri.clone();
+        {
+            let mut state = lock(&self.state);
+            state.track_ended_seq = state.track_ended_seq.wrapping_add(1);
+            if state.track_ended_seq == 0 {
+                state.track_ended_seq = 1;
+            }
+            state.ended_uri = Some(ended_uri);
+        }
         let frames = (u64::from(remaining) * u64::from(rate) / 1000) as usize;
         log::info!("crossfading into {} over {remaining} ms", track.uri);
         // Set first, so a join without gapless keeps the output running.
@@ -3468,6 +3502,99 @@ mod video_safety_tests {
         engine2.shutdown();
     }
 
+    /// The output says how long a packet waits from when it is handed over, so
+    /// the position's clock starts there too, however long writing it took.
+    #[test]
+    fn the_position_is_timed_from_when_its_sound_is_handed_over() {
+        const WRITE: Duration = Duration::from_millis(150);
+
+        /// When each packet came, and how much sound came before it.
+        type Handed = Arc<Mutex<Vec<(Instant, f64)>>>;
+        struct SlowSink(Handed, f64);
+        impl AudioSink for SlowSink {
+            fn start(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> crate::sink::OutputResult<()> {
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+                lock(&self.0).push((Instant::now(), self.1));
+                self.1 += packet.frames() as f64 * 1_000.0 / f64::from(packet.rate.max(1));
+                thread::sleep(WRITE);
+                Ok(())
+            }
+        }
+
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(MixedAutoplayCatalog {
+            song_url: song.url.clone(),
+            playlist_url: String::new(),
+            autoplay_seeds: Mutex::new(Vec::new()),
+        });
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let handed = Handed::default();
+        let sink_handed = Arc::clone(&handed);
+        let engine = Engine::with_outputs(
+            EngineConfig {
+                device_name: "Tidalfast".into(),
+                quality: Quality::Lossless,
+                adaptive: false,
+                normalisation: true,
+                autoplay: false,
+                gapless: true,
+                audio_device: None,
+                initial_volume: u16::MAX / 2,
+                volume_dir: std::path::PathBuf::new(),
+                audio_cache_dir: None,
+                audio_cache_limit: None,
+                crossfade_ms: 0,
+                offline_dir: None,
+                buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+                eq: crate::eq::shared(),
+                proxy: crate::settings::ProxyConfig::Off,
+                bit_perfect: false,
+                release_device_when_paused: true,
+                video: Default::default(),
+            },
+            catalog,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(move || {
+                Box::new(SlowSink(Arc::clone(&sink_handed), 0.0)) as Box<dyn AudioSink>
+            })),
+        )
+        .unwrap();
+        wait_state(&states, |s| s.connected);
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        // Past the report that the song plays, which comes before any sound.
+        let state = wait_state(&states, |s| {
+            s.playback == Playback::Playing && s.position_ms > 0
+        });
+        let at = state.position_at.expect("a playing song's clock runs");
+        let handed = lock(&handed);
+        let (came, _) = handed
+            .iter()
+            .find(|(_, before)| (before - f64::from(state.position_ms)).abs() < 2.0)
+            .expect("the position is where a packet starts");
+        let late = at.saturating_duration_since(*came);
+        assert!(late < WRITE / 2, "timed {late:?} after it was handed over");
+        drop(handed);
+        engine.shutdown();
+    }
+
     #[test]
     fn pause_rewinds_by_output_delay_and_natural_end_drains_sink() {
         use std::sync::atomic::AtomicUsize;
@@ -3894,5 +4021,216 @@ mod video_safety_tests {
             saw_early_preload,
             "next track should preload early once download completes and track passes 3 s"
         );
+    }
+
+    #[test]
+    fn pausing_during_load_or_loading_paused_stops_active_sink() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        struct BlockingContextCatalog {
+            song_url: String,
+            state: Mutex<(bool, bool)>,
+            changed: Condvar,
+        }
+
+        impl Catalog for BlockingContextCatalog {
+            fn context_tracks(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                let mut state = lock(&self.state);
+                state.0 = true;
+                self.changed.notify_all();
+                while !state.1 {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Ok(vec![local_track("tidal:track:2")])
+            }
+            fn tracks(&self, uris: &[String]) -> Result<Vec<LocalTrack>> {
+                Ok(uris.iter().map(|uri| local_track(uri)).collect())
+            }
+            fn stream(&self, _: &str, quality: Quality) -> Result<StreamInfo> {
+                Ok(StreamInfo {
+                    urls: vec![self.song_url.clone()],
+                    mime: "audio/wav".into(),
+                    codec: "pcm".into(),
+                    quality,
+                    ..StreamInfo::default()
+                })
+            }
+            fn autoplay(&self, _: &str) -> Result<Vec<LocalTrack>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct CountingSink {
+            starts: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl AudioSink for CountingSink {
+            fn start(&mut self) -> crate::sink::OutputResult<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stop(&mut self) -> crate::sink::OutputResult<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn write(&mut self, packet: Packet) -> crate::sink::OutputResult<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                let frames = packet.samples.len() / 2;
+                let rate = packet.rate.max(1);
+                thread::sleep(Duration::from_secs_f64(frames as f64 / f64::from(rate)));
+                Ok(())
+            }
+        }
+
+        let song = tests::serve(wav(decode::RATE, 4.0), None);
+        let catalog = Arc::new(BlockingContextCatalog {
+            song_url: song.url.clone(),
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+        });
+        let (sender, states) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let notify: Notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event {
+                let _ = lock(&sender).send(state);
+            }
+        });
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let config = EngineConfig {
+            device_name: "Tidalfast".into(),
+            quality: Quality::Lossless,
+            adaptive: false,
+            normalisation: true,
+            autoplay: false,
+            gapless: true,
+            audio_device: None,
+            initial_volume: u16::MAX / 2,
+            volume_dir: std::path::PathBuf::new(),
+            audio_cache_dir: None,
+            audio_cache_limit: None,
+            crossfade_ms: 0,
+            offline_dir: None,
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            eq: crate::eq::shared(),
+            proxy: crate::settings::ProxyConfig::Off,
+            bit_perfect: false,
+            release_device_when_paused: true,
+            video: Default::default(),
+        };
+        let sink_starts = Arc::clone(&starts);
+        let sink_stops = Arc::clone(&stops);
+        let sink_writes = Arc::clone(&writes);
+        let engine = Engine::with_outputs(
+            config,
+            Arc::clone(&catalog) as Arc<dyn Catalog>,
+            notify,
+            exclusive::platform_opener(),
+            Some(Arc::new(move || {
+                Box::new(CountingSink {
+                    starts: Arc::clone(&sink_starts),
+                    stops: Arc::clone(&sink_stops),
+                    writes: Arc::clone(&sink_writes),
+                }) as Box<dyn AudioSink>
+            })),
+        )
+        .unwrap();
+        wait_state(&states, |s| s.connected);
+
+        // 1. Start playing track 1 so the output sink is active.
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| s.playback == Playback::Playing && !s.loading);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while writes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+        // 2. Start a slow load, then pause before context resolution finishes.
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                context_uri: Some("tidal:playlist:slow".into()),
+                play: true,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        let entered_deadline = Instant::now() + Duration::from_secs(3);
+        let mut state = lock(&catalog.state);
+        while !state.0 {
+            let left = entered_deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "context_tracks was never called");
+            state = catalog
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
+
+        engine.command(PlayerCommand::Pause).unwrap();
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        while stops.load(Ordering::SeqCst) < 1 && Instant::now() < stop_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "pausing during an in-flight load must stop the active sink immediately"
+        );
+
+        // Release context load; track 2 settles into Paused without restarting the sink.
+        lock(&catalog.state).1 = true;
+        catalog.changed.notify_all();
+        wait_state(&states, |s| {
+            !s.loading
+                && s.playback == Playback::Paused
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:2")
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        // 3. Resume playback, then issue a paused Load (play: false).
+        let before_writes = writes.load(Ordering::SeqCst);
+        engine.command(PlayerCommand::Play).unwrap();
+        wait_state(&states, |s| s.playback == Playback::Playing);
+        let play_deadline = Instant::now() + Duration::from_secs(3);
+        while writes.load(Ordering::SeqCst) == before_writes && Instant::now() < play_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+        engine
+            .command(PlayerCommand::Load(LoadSpec {
+                uris: vec!["tidal:track:1".into()],
+                play: false,
+                ..LoadSpec::default()
+            }))
+            .unwrap();
+        wait_state(&states, |s| {
+            !s.loading
+                && s.playback == Playback::Paused
+                && s.track.as_ref().is_some_and(|t| t.uri == "tidal:track:1")
+        });
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            2,
+            "loading with play: false must stop the active sink"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        engine.shutdown();
     }
 }

@@ -1316,7 +1316,7 @@ impl SoftenedCovers {
         self.blurred(ctx, loader, uri, COVER_BLUR)
     }
 
-    /// The cover under TIDAL's 50-point page-header blur: a 256-point copy
+    /// The cover under TIDAL's 50-point page-header blur: a 128-point copy
     /// blurred hard enough that stretching it across the page header looks
     /// like the blurred full-size cover.
     pub fn wash(
@@ -2131,6 +2131,13 @@ mod tests {
                     );
                     if let Some(texture) = texture {
                         assert_eq!(texture.size(), [128, 128], "a preview at half the side");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                loop {
+                    if let Some(texture) = covers.blurred_to(&ctx, &loader, uri, 2.0) {
+                        assert_eq!(texture.size(), [256, 256], "a theme blur keeps full size");
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;

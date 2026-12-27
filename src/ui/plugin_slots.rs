@@ -325,7 +325,7 @@ pub(crate) mod css {
             return hex_color(hex);
         }
         for f in [
-            "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch",
+            "rgba", "rgb", "hsla", "hsl", "hwba", "hwb", "oklab", "oklch", "lab", "lch", "color",
         ] {
             if let Some(args) = func_ci(v, f)
                 && starts_with_ignore_ascii_case(args.trim_start(), "from")
@@ -813,17 +813,25 @@ pub(crate) mod css {
 
     /// Evaluates CSS Color 5 relative color syntax (`rgb(from ...)`,
     /// `hsl(from ...)`, `hwb(from ...)`, `oklab(from ...)`, `oklch(from ...)`,
-    /// `lab(from ...)`, `lch(from ...)`), including channel variables,
-    /// percentages, angle units, `none`, and `calc(...)` / `min()` / `max()` /
-    /// `clamp()` expressions.
+    /// `lab(from ...)`, `lch(from ...)`, `color(from ...)`), including channel
+    /// variables, percentages, angle units, `none`, and `calc(...)` / `min()` /
+    /// `max()` / `clamp()` expressions.
     fn relative_color(fn_name: &str, args: &str) -> Option<Color32> {
         use csscolorparser::Color;
         let rest = strip_prefix_ignore_ascii_case(args.trim_start(), "from")?.trim_start();
         let mut iter = words_iter(rest);
         let origin_tok = iter.next()?;
         let origin = color(origin_tok)?;
-        // Remaining channel syntax after `<origin>`: split top-level `/` for optional alpha.
-        let tail = rest[origin_tok.len()..].trim();
+        // Remaining channel syntax after `<origin>` (and `<space>` for `color()`):
+        // split top-level `/` for optional alpha.
+        let mut tail = rest.get(origin_tok.len()..)?.trim();
+        let color_space = if fn_name == "color" {
+            let space_tok = words_iter(tail).next()?;
+            tail = tail.get(space_tok.len()..)?.trim();
+            Some(space_tok)
+        } else {
+            None
+        };
         let (chan_part, alpha_part) = split_top_once(tail, '/');
         let mut chans = [""; 3];
         let mut count = 0usize;
@@ -948,8 +956,314 @@ pub(crate) mod css {
                 let [r, g, b, al] = Color::from_lcha(l, c, h.to_radians(), a).clamp().to_rgba8();
                 Some(Color32::from_rgba_unmultiplied(r, g, b, al))
             }
+            "color" => {
+                let space = ascii_cow_lower(color_space?);
+                let (origin_ch, is_xyz) = match space.as_ref() {
+                    "srgb" => (
+                        [
+                            f32::from(or) / 255.0,
+                            f32::from(og) / 255.0,
+                            f32::from(ob) / 255.0,
+                        ],
+                        false,
+                    ),
+                    "srgb-linear" => {
+                        let [lr, lg, lb, _] = oc.to_linear_rgba();
+                        ([lr, lg, lb], false)
+                    }
+                    "xyz" | "xyz-d65" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        ([x, y, z], true)
+                    }
+                    "xyz-d50" => {
+                        let [x, y, z, _] = oc.to_xyz_d50();
+                        ([x, y, z], true)
+                    }
+                    "display-p3" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_display_p3([x, y, z]), false)
+                    }
+                    "a98-rgb" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_a98_rgb([x, y, z]), false)
+                    }
+                    "prophoto-rgb" => {
+                        let [x, y, z, _] = oc.to_xyz_d50();
+                        (xyz50_to_prophoto_rgb([x, y, z]), false)
+                    }
+                    "rec2020" => {
+                        let [x, y, z, _] = oc.to_xyz_d65();
+                        (xyz65_to_rec2020([x, y, z]), false)
+                    }
+                    _ => return None,
+                };
+                let vars = if is_xyz {
+                    [
+                        ("x", origin_ch[0]),
+                        ("y", origin_ch[1]),
+                        ("z", origin_ch[2]),
+                        ("alpha", orig_a),
+                    ]
+                } else {
+                    [
+                        ("r", origin_ch[0]),
+                        ("g", origin_ch[1]),
+                        ("b", origin_ch[2]),
+                        ("alpha", orig_a),
+                    ]
+                };
+                let c0 = eval_rel_expr(chans[0], &vars, 1.0, false)?;
+                let c1 = eval_rel_expr(chans[1], &vars, 1.0, false)?;
+                let c2 = eval_rel_expr(chans[2], &vars, 1.0, false)?;
+                let a = eval_alpha(&vars)?;
+                let [r, g, b, al] = match space.as_ref() {
+                    "srgb" => [
+                        (c0 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c1 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c2 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ],
+                    "srgb-linear" => Color::from_linear_rgba(c0, c1, c2, a).clamp().to_rgba8(),
+                    "xyz" | "xyz-d65" => Color::from_xyz_d65(c0, c1, c2, a).clamp().to_rgba8(),
+                    "xyz-d50" => Color::from_xyz_d50(c0, c1, c2, a).clamp().to_rgba8(),
+                    "display-p3" => {
+                        let [x, y, z] = display_p3_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "a98-rgb" => {
+                        let [x, y, z] = a98_rgb_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "prophoto-rgb" => {
+                        let [x, y, z] = prophoto_rgb_to_xyz50([c0, c1, c2]);
+                        Color::from_xyz_d50(x, y, z, a).clamp().to_rgba8()
+                    }
+                    "rec2020" => {
+                        let [x, y, z] = rec2020_to_xyz65([c0, c1, c2]);
+                        Color::from_xyz_d65(x, y, z, a).clamp().to_rgba8()
+                    }
+                    _ => return None,
+                };
+                Some(Color32::from_rgba_unmultiplied(r, g, b, al))
+            }
             _ => None,
         }
+    }
+
+    fn mat3_mul(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+        [
+            m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+            m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+        ]
+    }
+
+    fn srgb_to_lin_f64(c: f64) -> f64 {
+        let a = c.abs();
+        if a <= 0.04045 {
+            c / 12.92
+        } else {
+            c.signum() * ((a + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn lin_to_srgb_f64(c: f64) -> f64 {
+        let a = c.abs();
+        if a <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            c.signum() * (1.055 * a.powf(1.0 / 2.4) - 0.055)
+        }
+    }
+
+    fn xyz65_to_display_p3(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            2.493_496_911_941_43,
+            -0.931_383_617_919_124,
+            -0.402_710_784_450_717,
+            -0.829_488_969_561_575,
+            1.762_664_060_318_35,
+            0.023_624_685_841_943_6,
+            0.035_845_830_243_784_5,
+            -0.076_172_389_268_041_8,
+            0.956_884_524_007_687,
+        ];
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [
+            lin_to_srgb_f64(lin[0]) as f32,
+            lin_to_srgb_f64(lin[1]) as f32,
+            lin_to_srgb_f64(lin[2]) as f32,
+        ]
+    }
+
+    fn display_p3_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.486_570_948_648_216,
+            0.265_667_693_169_093,
+            0.198_217_285_234_363,
+            0.228_974_564_069_749,
+            0.691_738_521_836_506,
+            0.079_286_914_093_745,
+            0.0,
+            0.045_113_381_858_902_6,
+            1.043_944_368_900_98,
+        ];
+        let lin = [
+            srgb_to_lin_f64(f64::from(rgb[0])),
+            srgb_to_lin_f64(f64::from(rgb[1])),
+            srgb_to_lin_f64(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz65_to_a98_rgb(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            2.041_587_903_810_75,
+            -0.565_006_974_278_86,
+            -0.344_731_350_778_33,
+            -0.969_243_636_280_88,
+            1.875_967_501_507_72,
+            0.041_555_057_407_175_6,
+            0.013_444_280_632_031_1,
+            -0.118_362_392_231_018,
+            1.015_174_994_391_21,
+        ];
+        let enc = |c: f64| c.signum() * c.abs().powf(256.0 / 563.0);
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn a98_rgb_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.576_669_042_910_131,
+            0.185_558_237_906_546,
+            0.188_228_646_234_995,
+            0.297_344_975_250_536,
+            0.627_363_566_255_466,
+            0.075_291_458_493_997_9,
+            0.027_031_361_386_412_3,
+            0.070_688_852_535_827_2,
+            0.991_337_536_837_639,
+        ];
+        let dec = |c: f64| c.signum() * c.abs().powf(563.0 / 256.0);
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz50_to_prophoto_rgb(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            1.345_798_973_102_83,
+            -0.255_580_100_079_975,
+            -0.051_106_285_067_534,
+            -0.544_622_493_902_835,
+            1.508_232_741_313_28,
+            0.020_536_032_391_479_7,
+            0.0,
+            0.0,
+            1.211_967_545_638_95,
+        ];
+        let enc = |c: f64| {
+            let a = c.abs();
+            if a < 1.0 / 512.0 {
+                16.0 * c
+            } else {
+                c.signum() * a.powf(1.0 / 1.8)
+            }
+        };
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn prophoto_rgb_to_xyz50(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.797_760_489_672_303,
+            0.135_185_837_175_74,
+            0.031_349_349_581_524_8,
+            0.288_071_128_229_293,
+            0.711_843_217_810_101,
+            8.565_396_060_525_9e-5,
+            0.0,
+            0.0,
+            0.825_104_602_510_46,
+        ];
+        let dec = |c: f64| {
+            let a = c.abs();
+            if a <= 16.0 / 512.0 {
+                c / 16.0
+            } else {
+                c.signum() * a.powf(1.8)
+            }
+        };
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
+    }
+
+    fn xyz65_to_rec2020(xyz: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            1.716_651_187_971_27,
+            -0.355_670_783_776_392,
+            -0.253_366_281_373_66,
+            -0.666_684_351_832_489,
+            1.616_481_236_634_94,
+            0.015_768_545_813_911_1,
+            0.017_639_857_445_310_8,
+            -0.042_770_613_257_808_5,
+            0.942_103_121_235_474,
+        ];
+        const ALPHA: f64 = 1.099_296_826_809_44;
+        const BETA: f64 = 0.018_053_968_510_807;
+        let enc = |c: f64| {
+            let a = c.abs();
+            if a >= BETA {
+                c.signum() * (ALPHA * a.powf(0.45) - (ALPHA - 1.0))
+            } else {
+                4.5 * c
+            }
+        };
+        let lin = mat3_mul(M, xyz.map(f64::from));
+        [enc(lin[0]) as f32, enc(lin[1]) as f32, enc(lin[2]) as f32]
+    }
+
+    fn rec2020_to_xyz65(rgb: [f32; 3]) -> [f32; 3] {
+        const M: [f64; 9] = [
+            0.636_958_048_301_291,
+            0.144_616_903_586_208,
+            0.168_880_975_164_172,
+            0.262_700_212_011_267,
+            0.677_998_071_518_871,
+            0.059_301_716_469_862,
+            0.0,
+            0.028_072_693_049_087_4,
+            1.060_985_057_710_79,
+        ];
+        const ALPHA: f64 = 1.099_296_826_809_44;
+        const BETA: f64 = 0.018_053_968_510_807;
+        let dec = |c: f64| {
+            let a = c.abs();
+            if a < BETA * 4.5 {
+                c / 4.5
+            } else {
+                c.signum() * ((a + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+            }
+        };
+        let lin = [
+            dec(f64::from(rgb[0])),
+            dec(f64::from(rgb[1])),
+            dec(f64::from(rgb[2])),
+        ];
+        let xyz = mat3_mul(M, lin);
+        [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
     }
 
     fn split_top_once(s: &str, sep: char) -> (&str, Option<&str>) {
@@ -3455,6 +3769,48 @@ pub fn floating(ui: &egui::Ui) {
                 place_layer(ui.ctx(), ("luna-float", node.id), used);
             });
     }
+    // Top-layer pass (`:popover-open` and `dialog:modal`): painted strictly
+    // above all regular floating nodes regardless of `z-index`, in DOM order.
+    let top_layer_nodes: Vec<&VNode> = overlay
+        .injected
+        .iter()
+        .filter(|i| window_level(&i.anchor, i.position))
+        .flat_map(|i| i.nodes.iter())
+        .filter(|node| node.top_layer && !node.style.hidden())
+        .collect();
+    for node in top_layer_nodes {
+        let style = &node.style;
+        let inert = style
+            .pointer_events
+            .as_deref()
+            .is_some_and(|p| p.trim() == "none");
+        let (pos, placed) = layer_origin(ui.ctx(), ("luna-top-layer", node.id), screen.min);
+        egui::Area::new(egui::Id::new(("luna-top-layer", node.id)))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .constrain(false)
+            .interactable(!inert && placed)
+            .show(ui.ctx(), |ui| {
+                let big_id = egui::Id::new(("luna-top-layer-big", node.id));
+                let big: Option<Rect> = ui.data(|d| d.get_temp(big_id));
+                if let Some(r) = big {
+                    ui.interact(
+                        r,
+                        egui::Id::new(("luna-top-layer-block", node.id)),
+                        Sense::click(),
+                    );
+                }
+                let used = positioned(ui, node, screen, inherit, &cx);
+                let now = (!inert && (node.tag == "dialog" || used.area() > screen.area() * 0.5))
+                    .then_some(if node.tag == "dialog" { screen } else { used });
+                if now != big {
+                    ui.data_mut(|d| d.insert_temp(big_id, now));
+                    plugin_dom::request_frame(ui.ctx());
+                }
+                ui.expand_to_include_rect(used);
+                place_layer(ui.ctx(), ("luna-top-layer", node.id), used);
+            });
+    }
 }
 
 /// Filters visible, non-negative `z-index` positioned floating overlays and
@@ -3469,7 +3825,7 @@ fn sorted_floating_nodes<'a>(nodes: impl Iterator<Item = &'a VNode>) -> Vec<(i64
                 .as_deref()
                 .is_some_and(|p| matches!(p.trim(), "fixed" | "absolute" | "sticky"));
             let z = z_index(style);
-            if style.hidden() || !positioned_now || z < 0 {
+            if style.hidden() || node.top_layer || !positioned_now || z < 0 {
                 return None;
             }
             Some((z, idx, node))
@@ -5303,10 +5659,40 @@ fn preferred_width(ui: &mut egui::Ui, node: &VNode, room: Rect, inherit: Inherit
     probe.min_rect().width().min(room.width())
 }
 
+/// Which of `[top, right, bottom, left]` margins are explicitly `auto`.
+fn margin_sides_auto(style: &Style) -> [bool; 4] {
+    let mut auto = [false; 4];
+    if let Some(m) = style.margin.as_deref() {
+        let words: Vec<&str> = css::words(m);
+        let is_auto = |s: &str| s.trim().eq_ignore_ascii_case("auto");
+        match words.as_slice() {
+            [a] => auto = [is_auto(a); 4],
+            [v, h] => auto = [is_auto(v), is_auto(h), is_auto(v), is_auto(h)],
+            [t, h, b] => auto = [is_auto(t), is_auto(h), is_auto(b), is_auto(h)],
+            [t, r, b, l, ..] => auto = [is_auto(t), is_auto(r), is_auto(b), is_auto(l)],
+            [] => {}
+        }
+    }
+    for (idx, side) in [
+        &style.margin_top,
+        &style.margin_right,
+        &style.margin_bottom,
+        &style.margin_left,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(v) = side.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            auto[idx] = v.eq_ignore_ascii_case("auto");
+        }
+    }
+    auto
+}
+
 /// Draw an `absolute`/`fixed` element inside `container` at its
 /// `top/right/bottom/left` (both of a pair give the size), offset by its
 /// transform's translation. Sizes from the last frame place right/bottom
-/// anchored and percentage-translated elements.
+/// anchored, `margin: auto` centred, and percentage-translated elements.
 fn positioned(ui: &mut egui::Ui, node: &VNode, container: Rect, inherit: Inherit, cx: &Cx) -> Rect {
     // Animate here so an animated translation moves the box once.
     let animated = moved(ui.ctx(), node, &node.style, inherit.color, cx);
@@ -5319,12 +5705,13 @@ fn positioned(ui: &mut egui::Ui, node: &VNode, container: Rect, inherit: Inherit
     let right = cx.len(&style.right, font, w);
     let top = cx.len(&style.top, font, h);
     let bottom = cx.len(&style.bottom, font, h);
+    let [mt_auto, mr_auto, mb_auto, ml_auto] = margin_sides_auto(style);
     let width = cx.len(&style.width, font, w).or(match (left, right) {
-        (Some(l), Some(r)) => Some((w - l - r).max(0.0)),
+        (Some(l), Some(r)) if !ml_auto && !mr_auto => Some((w - l - r).max(0.0)),
         _ => None,
     });
     let height = cx.len(&style.height, font, h).or(match (top, bottom) {
-        (Some(t), Some(b)) => Some((h - t - b).max(0.0)),
+        (Some(t), Some(b)) if !mt_auto && !mb_auto => Some((h - t - b).max(0.0)),
         _ => None,
     });
     // A `border-box` is never smaller than its padding and border (a CSS
@@ -5334,13 +5721,35 @@ fn positioned(ui: &mut egui::Ui, node: &VNode, container: Rect, inherit: Inherit
     let height = height.map(|h| h.max(least.y));
     let size = vec2(width.unwrap_or(last.x), height.unwrap_or(last.y));
     let x = match (left, right) {
-        (Some(l), _) => container.left() + l,
+        (Some(l), Some(r)) => {
+            let span = (w - l - r).max(0.0);
+            if ml_auto && mr_auto {
+                container.left() + l + ((span - size.x) * 0.5).max(0.0)
+            } else if ml_auto {
+                container.right() - r - size.x
+            } else {
+                container.left() + l
+            }
+        }
+        (Some(l), None) => container.left() + l,
         (None, Some(r)) => container.right() - r - size.x,
+        (None, None) if node.top_layer => container.left() + ((w - size.x) * 0.5).max(0.0),
         _ => container.left(),
     };
     let y = match (top, bottom) {
-        (Some(t), _) => container.top() + t,
+        (Some(t), Some(b)) => {
+            let span = (h - t - b).max(0.0);
+            if mt_auto && mb_auto {
+                container.top() + t + ((span - size.y) * 0.5).max(0.0)
+            } else if mt_auto {
+                container.bottom() - b - size.y
+            } else {
+                container.top() + t
+            }
+        }
+        (Some(t), None) => container.top() + t,
         (None, Some(b)) => container.bottom() - b - size.y,
+        (None, None) if node.top_layer => container.top() + ((h - size.y) * 0.5).max(0.0),
         _ => container.top(),
     };
     let xf = style
@@ -5504,7 +5913,7 @@ fn behind(overlay: &crate::luna::dom::DomOverlay) -> impl Iterator<Item = &VNode
             } else {
                 fixed_behind(n)
             };
-            placed && z_index(&n.style) < 0 && !n.style.hidden()
+            placed && !n.top_layer && z_index(&n.style) < 0 && !n.style.hidden()
         })
         .map(|(_, n)| n)
 }
@@ -5596,71 +6005,90 @@ fn bolder(weight: u16) -> u16 {
     }
 }
 
-/// Draw `add` in a vertical scroll area when `scroll` gives its height
-/// (`true`: the box is that tall; `false`: at most that tall), else as it is.
+/// Draw `add` in a scroll area when `scroll_x` or `scroll_y` gives a scrolled
+/// axis (`true`: fixed extent; `false`: `max-*` extent), else as it is.
 fn scroll_box<R>(
     ui: &mut egui::Ui,
     id: u64,
-    scroll: Option<(f32, bool)>,
+    scroll_x: Option<(f32, bool)>,
+    scroll_y: Option<(f32, bool)>,
     style: &Style,
     offset: Option<f32>,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    match scroll {
-        Some((height, fixed)) => {
-            let mut area = egui::ScrollArea::vertical()
-                .id_salt(("luna-scroll", id))
-                .max_height(height.max(1.0))
-                // egui's 64-point least height for a scroll area: a box of a
-                // definite height is that tall (lyrics-everywhere's lyrics
-                // got 64 points of a 14-point share and ran past the window),
-                // and one held to a smaller `max-height` is at most that.
-                .min_scrolled_height(if fixed {
-                    height.max(0.0)
-                } else {
-                    height.clamp(0.0, 64.0)
-                })
-                .auto_shrink([false, !fixed]);
-            // `scrollbar-width: none` scrolls with no bar
-            // (lyrics-everywhere's lyrics).
-            if style
-                .scrollbar_width
-                .as_deref()
-                .is_some_and(|w| w.trim() == "none")
-            {
-                area = area
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-            }
-            // `scrollTop =`, `scrollTo()`, `scrollBy()` from the page.
-            if let Some(top) = offset {
-                area = area.vertical_scroll_offset(top.max(0.0));
-            }
-            let out = area.show(ui, add);
-            // The page reads where the box is (`scrollTop`, `scrollHeight`)
-            // and hears `scroll` when the user or a script moves it; the
-            // first report and a change of what it holds only update what
-            // it reads, as no scroll happened.
-            let top = out.state.offset.y;
-            let held = out.content_size.y;
-            let sent_id = egui::Id::new(("luna-scroll-sent", id));
-            let last: Option<[f32; 2]> = ui.data(|d| d.get_temp(sent_id));
-            let moved = last.is_some_and(|l| (l[0] - top).abs() > 0.5);
-            if moved || last.is_none_or(|l| (l[1] - held).abs() > 0.5) {
-                ui.data_mut(|d| d.insert_temp(sent_id, [top, held]));
-                plugin_dom::send(
-                    DomTarget::Node(id),
-                    "scroll",
-                    json!({
-                        "scrollTop": top,
-                        "scrollHeight": held.max(out.inner_rect.height()),
-                        "quiet": !moved,
-                    }),
-                );
-            }
-            out.inner
-        }
-        None => add(ui),
+    if scroll_x.is_none() && scroll_y.is_none() {
+        return add(ui);
     }
+    let mut area = match (scroll_x, scroll_y) {
+        (Some(_), Some(_)) => egui::ScrollArea::both(),
+        (Some(_), None) => egui::ScrollArea::horizontal(),
+        (None, Some(_)) => egui::ScrollArea::vertical(),
+        (None, None) => unreachable!(),
+    }
+    .id_salt(("luna-scroll", id));
+    if let Some((width, _fixed_x)) = scroll_x {
+        area = area.max_width(width.max(1.0));
+    }
+    if let Some((height, fixed_y)) = scroll_y {
+        area = area
+            .max_height(height.max(1.0))
+            // egui's 64-point least height for a scroll area: a box of a
+            // definite height is that tall, and one held to a smaller
+            // `max-height` is at most that.
+            .min_scrolled_height(if fixed_y {
+                height.max(0.0)
+            } else {
+                height.clamp(0.0, 64.0)
+            });
+    }
+    let shrink_x = match scroll_x {
+        Some((_, fixed_x)) => !fixed_x,
+        None => false,
+    };
+    let shrink_y = match scroll_y {
+        Some((_, fixed_y)) => !fixed_y,
+        None => true,
+    };
+    area = area.auto_shrink([shrink_x, shrink_y]);
+    // `scrollbar-width: none` scrolls with no bar.
+    if style
+        .scrollbar_width
+        .as_deref()
+        .is_some_and(|w| w.trim() == "none")
+    {
+        area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    }
+    // `scrollTop =`, `scrollTo()`, `scrollBy()` from the page.
+    if let Some(top) = offset
+        && scroll_y.is_some()
+    {
+        area = area.vertical_scroll_offset(top.max(0.0));
+    }
+    let out = area.show(ui, add);
+    // The page reads where the box is (`scrollTop`, `scrollHeight`,
+    // `scrollLeft`, `scrollWidth`) and hears `scroll` when moved.
+    let top = out.state.offset.y;
+    let held_y = out.content_size.y;
+    let left = out.state.offset.x;
+    let held_x = out.content_size.x;
+    let sent_id = egui::Id::new(("luna-scroll-sent", id));
+    let last: Option<[f32; 4]> = ui.data(|d| d.get_temp(sent_id));
+    let moved = last.is_some_and(|l| (l[0] - top).abs() > 0.5 || (l[2] - left).abs() > 0.5);
+    if moved || last.is_none_or(|l| (l[1] - held_y).abs() > 0.5 || (l[3] - held_x).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(sent_id, [top, held_y, left, held_x]));
+        plugin_dom::send(
+            DomTarget::Node(id),
+            "scroll",
+            json!({
+                "scrollTop": top,
+                "scrollHeight": held_y.max(out.inner_rect.height()),
+                "scrollLeft": left,
+                "scrollWidth": held_x.max(out.inner_rect.width()),
+                "quiet": !moved,
+            }),
+        );
+    }
+    out.inner
 }
 
 /// Whether a child sits on a line of text: a text node, an element with
@@ -5929,21 +6357,50 @@ fn axis_scale(transform: &str) -> Vec2 {
     s
 }
 
-/// A track of `grid-template-columns`: a length, a share of the free room
-/// (`fr`), or as wide as what its items hold (`auto`, `max-content`).
+/// Upper bound of a `minmax(min, max)` CSS Grid track.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Track {
+enum TrackMax {
     Fixed(f32),
     Share(f32),
     Auto,
 }
 
+/// A track of `grid-template-columns`/`grid-template-rows`: a fixed length,
+/// a share of the free room (`fr`), content-sized (`auto`/`max-content`), or
+/// `minmax(min, max)` preserving its minimum size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Track {
+    Fixed(f32),
+    Share(f32),
+    Auto,
+    MinMax { min: f32, max: TrackMax },
+}
+
+impl Track {
+    fn min_size(self) -> f32 {
+        match self {
+            Track::Fixed(w) => w,
+            Track::MinMax { min, .. } => min,
+            Track::Share(_) | Track::Auto => 0.0,
+        }
+    }
+
+    fn is_auto(self) -> bool {
+        matches!(
+            self,
+            Track::Auto
+                | Track::MinMax {
+                    max: TrackMax::Auto,
+                    ..
+                }
+        )
+    }
+}
+
 /// The widths of `grid-template-columns` in `room` (lengths, `fr`
 /// shares of what the other tracks and the gaps leave, `minmax(min, max)`
-/// as its max, `repeat(n, ...)`, `auto` as wide as its items' content,
-/// `content[i]` for track `i`, with the free room shared out among the
-/// `auto` tracks when none takes `fr`, as CSS Grid stretches them);
-/// `None` for what it cannot read.
+/// respecting `min`, `repeat(n | auto-fill | auto-fit, ...)`, `auto` as wide
+/// as its items' content); `None` for what it cannot read.
 #[cfg(test)]
 fn grid_columns(
     template: &str,
@@ -5954,52 +6411,137 @@ fn grid_columns(
     content: &[f32],
 ) -> Option<Vec<f32>> {
     Some(track_widths(
-        &grid_tracks(template, room, font, viewport)?,
+        &grid_tracks(template, room, gap, font, viewport)?,
         room,
         gap,
         content,
     ))
 }
 
-/// The widths of `tracks` in `room`, `gap` apart; see `grid_columns`.
+/// The widths of `tracks` in `room`, `gap` apart; enforces `minmax` minimums
+/// and distributes free space across `fr` (or `auto` when no `fr` exists).
 fn track_widths(tracks: &[Track], room: f32, gap: f32, content: &[f32]) -> Vec<f32> {
     let content_of = |i: usize| content.get(i).copied().unwrap_or(0.0).max(0.0);
     let mut fixed = 0.0;
     let mut shares = 0.0;
     let mut autos = 0;
+    let mut widths = vec![0.0f32; tracks.len()];
+    let mut flex_idx: Vec<(usize, f32, f32)> = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
-        match t {
-            Track::Fixed(w) => fixed += w,
-            Track::Share(f) => shares += f,
+        match *t {
+            Track::Fixed(w) => {
+                widths[i] = w;
+                fixed += w;
+            }
+            Track::Share(f) => {
+                shares += f;
+                flex_idx.push((i, 0.0, f));
+            }
             Track::Auto => {
-                fixed += content_of(i);
+                let c = content_of(i);
+                widths[i] = c;
+                fixed += c;
                 autos += 1;
+            }
+            Track::MinMax { min, max } => match max {
+                TrackMax::Fixed(hi) => {
+                    let w = hi.max(min);
+                    widths[i] = w;
+                    fixed += w;
+                }
+                TrackMax::Share(f) => {
+                    shares += f;
+                    flex_idx.push((i, min, f));
+                }
+                TrackMax::Auto => {
+                    let c = content_of(i).max(min);
+                    widths[i] = c;
+                    fixed += c;
+                    autos += 1;
+                }
+            },
+        }
+    }
+    let total_gap = gap * tracks.len().saturating_sub(1) as f32;
+    let mut free = (room - fixed - total_gap).max(0.0);
+    if shares > 0.0 {
+        // Iteratively freeze any flexible `minmax(min, Xfr)` track whose
+        // proportional share falls below its minimum, redistributing what is left.
+        let mut active = flex_idx;
+        let mut rem_shares = shares;
+        loop {
+            let mut froze = false;
+            let mut next = Vec::with_capacity(active.len());
+            for (i, min, f) in active {
+                let share_w = if rem_shares > 0.0 {
+                    free * f / rem_shares
+                } else {
+                    0.0
+                };
+                if min > 0.0 && share_w < min {
+                    widths[i] = min;
+                    free = (free - min).max(0.0);
+                    rem_shares = (rem_shares - f).max(0.0);
+                    froze = true;
+                } else {
+                    next.push((i, min, f));
+                }
+            }
+            if !froze {
+                for (i, min, f) in next {
+                    widths[i] = if rem_shares > 0.0 {
+                        (free * f / rem_shares).max(min)
+                    } else {
+                        min
+                    };
+                }
+                break;
+            }
+            active = next;
+        }
+    } else if autos > 0 && free > 0.0 {
+        let extra = free / autos as f32;
+        for (i, t) in tracks.iter().enumerate() {
+            if t.is_auto() {
+                widths[i] += extra;
             }
         }
     }
-    let free = (room - fixed - gap * tracks.len().saturating_sub(1) as f32).max(0.0);
-    tracks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| match t {
-            Track::Fixed(w) => *w,
-            Track::Share(f) if shares > 0.0 => free * f / shares,
-            Track::Share(_) => 0.0,
-            Track::Auto if shares > 0.0 => content_of(i),
-            Track::Auto => content_of(i) + free / autos as f32,
-        })
-        .collect()
+    widths
 }
 
-/// The tracks of `grid-template-columns`; `None` for what it cannot read.
-fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Option<Vec<Track>> {
+/// The tracks of `grid-template-columns` / `grid-template-rows`, plus whether
+/// `repeat(auto-fit, ...)` was used.
+fn grid_tracks_info(
+    template: &str,
+    room: f32,
+    gap: f32,
+    font: f32,
+    viewport: [f32; 2],
+) -> Option<(Vec<Track>, bool)> {
+    fn parse_min(t: &str, room: f32, font: f32, viewport: [f32; 2]) -> f32 {
+        let t = t.trim();
+        if matches!(t, "auto" | "min-content" | "max-content") {
+            return 0.0;
+        }
+        css::length(t, font, room, viewport).unwrap_or(0.0).max(0.0)
+    }
     fn track(t: &str, room: f32, font: f32, viewport: [f32; 2]) -> Option<Track> {
         let t = t.trim();
         if let Some(inner) = t.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')')) {
             let parts = css::split_top(inner, ',');
-            return track(parts.get(1)?, room, font, viewport);
+            let lo = parse_min(parts.first()?, room, font, viewport);
+            let hi = match track(parts.get(1)?, room, font, viewport)? {
+                Track::Fixed(w) => TrackMax::Fixed(w),
+                Track::Share(f) => TrackMax::Share(f),
+                Track::Auto => TrackMax::Auto,
+                Track::MinMax { max, .. } => max,
+            };
+            return Some(Track::MinMax { min: lo, max: hi });
         }
-        if matches!(t, "auto" | "max-content" | "min-content" | "fit-content") {
+        if matches!(t, "auto" | "max-content" | "min-content" | "fit-content")
+            || t.starts_with("fit-content(")
+        {
             return Some(Track::Auto);
         }
         if let Some(n) = t.strip_suffix("fr") {
@@ -6013,6 +6555,7 @@ fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Opti
         css::length(t, font, room, viewport).map(|w| Track::Fixed(w.max(0.0)))
     }
     let mut tracks = Vec::new();
+    let mut auto_fit = false;
     for tok in css::split_top(template.trim(), ' ')
         .into_iter()
         .filter(|t| !t.trim().is_empty())
@@ -6022,15 +6565,39 @@ fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Opti
             .strip_prefix("repeat(")
             .and_then(|r| r.strip_suffix(')'))
         {
-            let (n, what) = inner.split_once(',')?;
-            let n: usize = n.trim().parse().ok()?;
-            for _ in 0..n.min(64) {
-                for t in css::split_top(what.trim(), ' ')
-                    .into_iter()
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    tracks.push(track(t, room, font, viewport)?);
+            let (n_raw, what) = inner.split_once(',')?;
+            let pattern: Option<Vec<Track>> = css::split_top(what.trim(), ' ')
+                .into_iter()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| track(t, room, font, viewport))
+                .collect();
+            let pattern = pattern?;
+            if pattern.is_empty() {
+                return None;
+            }
+            let n_str = n_raw.trim();
+            let reps = if n_str.eq_ignore_ascii_case("auto-fill")
+                || n_str.eq_ignore_ascii_case("auto-fit")
+            {
+                if n_str.eq_ignore_ascii_case("auto-fit") {
+                    auto_fit = true;
                 }
+                let pat_min: f32 = pattern.iter().map(|t| t.min_size()).sum::<f32>()
+                    + gap * pattern.len().saturating_sub(1) as f32;
+                let max_reps = (64 / pattern.len()).max(1);
+                if pat_min > 0.0 && room.is_finite() && room > 0.0 {
+                    (((room + gap) / (pat_min + gap)).floor() as usize).clamp(1, max_reps)
+                } else {
+                    1
+                }
+            } else {
+                n_str
+                    .parse::<usize>()
+                    .ok()?
+                    .min((64 / pattern.len()).max(1))
+            };
+            for _ in 0..reps {
+                tracks.extend(pattern.iter().copied());
             }
         } else {
             tracks.push(track(tok, room, font, viewport)?);
@@ -6039,20 +6606,92 @@ fn grid_tracks(template: &str, room: f32, font: f32, viewport: [f32; 2]) -> Opti
     if tracks.is_empty() || tracks.len() > 64 {
         return None;
     }
-    Some(tracks)
+    Some((tracks, auto_fit))
+}
+
+/// The tracks of `grid-template-columns`; `None` for what it cannot read.
+fn grid_tracks(
+    template: &str,
+    room: f32,
+    gap: f32,
+    font: f32,
+    viewport: [f32; 2],
+) -> Option<Vec<Track>> {
+    grid_tracks_info(template, room, gap, font, viewport).map(|(t, _)| t)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GridPlacement {
+    start: Option<usize>,
+    span: usize,
+}
+
+fn parse_grid_placement(raw: Option<&str>, track_count: usize) -> GridPlacement {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GridPlacement {
+            start: None,
+            span: 1,
+        };
+    };
+    let line_idx = |tok: &str| -> Option<usize> {
+        let n: isize = tok.trim().parse().ok()?;
+        if n > 0 {
+            Some((n - 1) as usize)
+        } else if n < 0 {
+            Some((track_count as isize + 1 + n).max(0) as usize)
+        } else {
+            None
+        }
+    };
+    let parse_span = |tok: &str| -> Option<usize> {
+        let rest = tok.trim().strip_prefix("span")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim().parse::<usize>().ok().filter(|&n| n >= 1)
+    };
+    if let Some((lhs, rhs)) = raw.split_once('/') {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if let Some(s) = parse_span(lhs) {
+            let start = line_idx(rhs).map(|e| e.saturating_sub(s));
+            return GridPlacement { start, span: s };
+        }
+        if let Some(s) = parse_span(rhs) {
+            return GridPlacement {
+                start: line_idx(lhs),
+                span: s,
+            };
+        }
+        let start = line_idx(lhs);
+        let end = line_idx(rhs);
+        let span = match (start, end) {
+            (Some(s), Some(e)) => e.saturating_sub(s).max(1),
+            _ => 1,
+        };
+        return GridPlacement { start, span };
+    }
+    if let Some(s) = parse_span(raw) {
+        return GridPlacement {
+            start: None,
+            span: s,
+        };
+    }
+    GridPlacement {
+        start: line_idx(raw),
+        span: 1,
+    }
 }
 
 /// `display: grid` items in rows of `tracks`, `gaps` (`[row, column]`)
 /// apart. An item in an `auto` track is as wide as what it holds, on one
 /// line (its max-content width, measured: the track is the widest of its
 /// items last frame); any other is stretched over its cell's width, as
-/// `justify-items: stretch` places it (lyrics-everywhere's colour
-/// presets, miniplayer's progress bar between its two times). A row is
-/// as tall as its tallest item; `align` places the others in it by their
-/// heights last frame (`align-items`: the start unless it says `center`
-/// or `end`).
+/// `justify-items: stretch` places it. Supports `grid-column` / `grid-row`
+/// placement and spans (`span N`, `start / end`, `1 / -1`).
 struct GridSpec<'a> {
     tracks: &'a [Track],
+    auto_fit: bool,
     row_tracks: Option<&'a [Track]>,
     gaps: [f32; 2],
     align: Align,
@@ -6070,6 +6709,7 @@ fn draw_grid(
 ) -> bool {
     let GridSpec {
         tracks,
+        auto_fit,
         row_tracks,
         gaps,
         align,
@@ -6079,14 +6719,236 @@ fn draw_grid(
     } = spec;
     let width_id = |c: &VNode| egui::Id::new(("luna-grid-w", c.id));
     let height_id = |c: &VNode| egui::Id::new(("luna-grid-h", c.id));
-    let n = tracks.len().max(1);
+    let has_explicit_placement = items
+        .iter()
+        .any(|c| c.style.grid_column.is_some() || c.style.grid_row.is_some());
+    let eff_tracks =
+        if auto_fit && !has_explicit_placement && !items.is_empty() && items.len() < tracks.len() {
+            &tracks[..items.len()]
+        } else {
+            tracks
+        };
+    let n = eff_tracks.len().max(1);
+    if has_explicit_placement {
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let ensure_rows = |occ: &mut Vec<Vec<bool>>, upto: usize| {
+            while occ.len() < upto {
+                occ.push(vec![false; n]);
+            }
+        };
+        let is_free = |occ: &[Vec<bool>], r: usize, c: usize, rs: usize, cs: usize| -> bool {
+            for rr in r..r + rs {
+                if let Some(row) = occ.get(rr) {
+                    for cc in c..c + cs {
+                        if row.get(cc).copied().unwrap_or(false) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let mut placements: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(items.len());
+        let mut cur_r = 0usize;
+        let mut cur_c = 0usize;
+        let explicit_row_count = row_tracks.map_or(0, |rt| rt.len());
+        for c in items {
+            let cp = parse_grid_placement(c.style.grid_column.as_deref(), n);
+            let rp = parse_grid_placement(c.style.grid_row.as_deref(), explicit_row_count.max(1));
+            let col_span = cp.span.clamp(1, n);
+            let row_span = rp.span.clamp(1, 64);
+            let (row, col) = match (rp.start, cp.start) {
+                (Some(r), Some(col)) => {
+                    let col = col.min(n - 1);
+                    (r.min(256), col)
+                }
+                (None, Some(col)) => {
+                    let col = col.min(n - 1);
+                    let cs = col_span.min(n - col);
+                    let mut r = 0;
+                    while r < 256 && !is_free(&occupied, r, col, row_span, cs) {
+                        r += 1;
+                    }
+                    (r, col)
+                }
+                (Some(r), None) => {
+                    let r = r.min(256);
+                    let mut col = 0;
+                    while col + col_span <= n && !is_free(&occupied, r, col, row_span, col_span) {
+                        col += 1;
+                    }
+                    if col + col_span > n {
+                        col = 0;
+                    }
+                    (r, col)
+                }
+                (None, None) => {
+                    loop {
+                        if cur_c + col_span > n {
+                            cur_r += 1;
+                            cur_c = 0;
+                        }
+                        if cur_r >= 256 || is_free(&occupied, cur_r, cur_c, row_span, col_span) {
+                            break;
+                        }
+                        cur_c += 1;
+                    }
+                    let pos = (cur_r.min(256), cur_c);
+                    cur_c += col_span;
+                    pos
+                }
+            };
+            let eff_cs = col_span.min(n - col).max(1);
+            ensure_rows(&mut occupied, row + row_span);
+            for occ_row in &mut occupied[row..row + row_span] {
+                for cell in &mut occ_row[col..col + eff_cs] {
+                    *cell = true;
+                }
+            }
+            placements.push((row, col, row_span, eff_cs));
+        }
+        let num_rows = occupied.len().max(1);
+        let mut content = vec![0.0f32; n];
+        for (c, &(_, col, _, cs)) in items.iter().zip(&placements) {
+            if cs == 1
+                && let Some(w) = ui.data(|d| d.get_temp::<f32>(width_id(c)))
+            {
+                content[col] = content[col].max(w);
+            }
+        }
+        let cols = track_widths(eff_tracks, ui.available_width(), gaps[1], &content);
+        let mut col_x = vec![0.0f32; n];
+        for i in 1..n {
+            col_x[i] = col_x[i - 1] + cols[i - 1] + gaps[1];
+        }
+        let mut row_content = vec![0.0f32; num_rows];
+        for (c, &(row, _, rs, _)) in items.iter().zip(&placements) {
+            if let Some(h) = ui.data(|d| d.get_temp::<f32>(height_id(c))) {
+                if rs == 1 {
+                    row_content[row] = row_content[row].max(h);
+                } else {
+                    let per = ((h - gaps[0] * (rs - 1) as f32).max(0.0)) / rs as f32;
+                    for cell in &mut row_content[row..row + rs] {
+                        *cell = cell.max(per);
+                    }
+                }
+            }
+        }
+        let row_heights = if let Some(rt) = row_tracks {
+            let explicit: Vec<Track> = (0..num_rows)
+                .map(|ri| rt.get(ri).copied().unwrap_or(Track::Auto))
+                .collect();
+            let avail_h = definite_height
+                .unwrap_or_else(|| ui.available_height())
+                .max(0.0);
+            track_widths(&explicit, avail_h, gaps[0], &row_content)
+        } else {
+            let mut hs = row_content;
+            if num_rows == 1
+                && let Some(dh) = definite_height
+            {
+                hs[0] = hs[0].max(dh);
+            }
+            hs
+        };
+        let mut row_y = vec![0.0f32; num_rows];
+        for i in 1..num_rows {
+            row_y[i] = row_y[i - 1] + row_heights[i - 1] + gaps[0];
+        }
+        let total_w = cols.iter().sum::<f32>() + gaps[1] * n.saturating_sub(1) as f32;
+        let total_h = row_heights.iter().sum::<f32>() + gaps[0] * num_rows.saturating_sub(1) as f32;
+        let origin = ui.cursor().min;
+        let mut drawn = false;
+        let mut max_bottom = origin.y + total_h;
+        for (child, &(row, col, rs, cs)) in items.iter().zip(&placements) {
+            let span_w = cols[col..col + cs].iter().sum::<f32>() + gaps[1] * (cs - 1) as f32;
+            let span_h = row_heights[row..row + rs].iter().sum::<f32>() + gaps[0] * (rs - 1) as f32;
+            let own_w: Option<f32> = ui.data(|d| d.get_temp(width_id(child)));
+            let own_h: Option<f32> = ui.data(|d| d.get_temp(height_id(child)));
+            let stretch_child = row_tracks.is_some()
+                && span_h > 0.0
+                && align_stretch
+                && child
+                    .style
+                    .align_self
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|a| matches!(a, "" | "auto" | "normal" | "stretch"));
+            let child_given = stretch_child.then_some(span_h);
+            let skip_y = if stretch_child {
+                0.0
+            } else {
+                own_h.map_or(0.0, |oh| match align {
+                    Align::Center => ((span_h - oh) / 2.0).max(0.0),
+                    Align::Max => (span_h - oh).max(0.0),
+                    Align::Min => 0.0,
+                })
+            };
+            let skip_x = own_w.map_or(0.0, |ow| match justify {
+                Align::Center => ((span_w - ow) / 2.0).max(0.0),
+                Align::Max => (span_w - ow).max(0.0),
+                Align::Min => 0.0,
+            });
+            let cell_h = if span_h > 0.0 {
+                span_h
+            } else {
+                ui.available_height().max(1.0)
+            };
+            let cell_rect = Rect::from_min_size(
+                egui::pos2(
+                    origin.x + col_x[col] + skip_x,
+                    origin.y + row_y[row] + skip_y,
+                ),
+                vec2((span_w - skip_x).max(1.0), (cell_h - skip_y).max(1.0)),
+            );
+            let prev_shrink = SHRINK.with(|s| s.get());
+            let prev_fit = FIT_ITEM.with(|s| s.get());
+            let prev_col = IN_COLUMN.with(|s| s.get());
+            let mut cell = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("luna-grid-cell", child.id))
+                    .max_rect(cell_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            cell.spacing_mut().item_spacing.y = 0.0;
+            let auto = cs == 1 && eff_tracks.get(col).is_some_and(|t| t.is_auto());
+            if auto {
+                cell.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                IN_COLUMN.with(|s| s.set(false));
+            } else if justify == Align::Min {
+                cell.set_width(span_w);
+                IN_COLUMN.with(|s| s.set(true));
+            } else {
+                SHRINK.with(|s| s.set(true));
+                FIT_ITEM.with(|s| s.set(true));
+                IN_COLUMN.with(|s| s.set(false));
+            }
+            let r = cell.scope(|ui| draw_given(ui, child, child_given, inherit, cx));
+            drawn |= r.inner;
+            let used = r.response.rect.size();
+            max_bottom = max_bottom.max(cell_rect.min.y + used.y);
+            SHRINK.with(|s| s.set(prev_shrink));
+            FIT_ITEM.with(|s| s.set(prev_fit));
+            IN_COLUMN.with(|s| s.set(prev_col));
+            if (auto || justify != Align::Min) && own_w.is_none_or(|l| (l - used.x).abs() > 0.5) {
+                ui.data_mut(|d| d.insert_temp(width_id(child), used.x));
+                plugin_dom::request_frame(ui.ctx());
+            }
+            if !stretch_child && own_h.is_none_or(|l| (l - used.y).abs() > 0.5) {
+                ui.data_mut(|d| d.insert_temp(height_id(child), used.y));
+                plugin_dom::request_frame(ui.ctx());
+            }
+        }
+        ui.allocate_space(vec2(total_w.max(1.0), (max_bottom - origin.y).max(0.0)));
+        return drawn;
+    }
     let mut content = vec![0.0f32; n];
     for (i, c) in items.iter().enumerate() {
         if let Some(w) = ui.data(|d| d.get_temp::<f32>(width_id(c))) {
             content[i % n] = content[i % n].max(w);
         }
     }
-    let cols = track_widths(tracks, ui.available_width(), gaps[1], &content);
+    let cols = track_widths(eff_tracks, ui.available_width(), gaps[1], &content);
     let num_rows = items.len().div_ceil(n);
     let resolved_rows: Option<(Vec<Track>, Vec<f32>)> = row_tracks.map(|rt| {
         let mut explicit = Vec::with_capacity(num_rows);
@@ -6154,7 +7016,9 @@ fn draw_grid(
             }
             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = gaps[1];
-                for (((child, w), track), own) in row.iter().zip(&cols).zip(tracks).zip(&heights) {
+                for (((child, w), track), own) in
+                    row.iter().zip(&cols).zip(eff_tracks).zip(&heights)
+                {
                     let own_w: Option<f32> = ui.data(|d| d.get_temp(width_id(child)));
                     let stretch_child = explicit_h.is_some()
                         && row_h > 0.0
@@ -6190,7 +7054,7 @@ fn draw_grid(
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            let auto = *track == Track::Auto;
+                            let auto = track.is_auto();
                             let prev_shrink = SHRINK.with(|s| s.get());
                             let prev_fit = FIT_ITEM.with(|s| s.get());
                             let prev_col = IN_COLUMN.with(|s| s.get());
@@ -6333,8 +7197,15 @@ fn draw_wrapped(
     drawn
 }
 
-/// An element's `flex-grow` (the first number of `flex`).
+/// An element's `flex-grow` (explicit `flex-grow` longhand, or first number of `flex`).
 fn flex_grow(style: &Style) -> f32 {
+    if let Some(fg) = style.flex_grow.as_deref()
+        && let Ok(n) = fg.trim().parse::<f32>()
+        && n.is_finite()
+        && n >= 0.0
+    {
+        return n;
+    }
     let Some(flex) = style.flex.as_deref() else {
         return 0.0;
     };
@@ -6347,6 +7218,123 @@ fn flex_grow(style: &Style) -> f32 {
             .and_then(|n| n.parse::<f32>().ok())
             .filter(|n| n.is_finite() && *n > 0.0)
             .unwrap_or(0.0),
+    }
+}
+
+/// An element's `flex-shrink` (explicit `flex-shrink` longhand, or from `flex`; default `1.0`).
+fn flex_shrink(style: &Style) -> f32 {
+    if let Some(fs) = style.flex_shrink.as_deref()
+        && let Ok(n) = fs.trim().parse::<f32>()
+        && n.is_finite()
+        && n >= 0.0
+    {
+        return n;
+    }
+    let Some(flex) = style.flex.as_deref() else {
+        return 1.0;
+    };
+    match flex.trim() {
+        "none" => 0.0,
+        "auto" | "initial" => 1.0,
+        f => {
+            let mut toks = f.split_whitespace();
+            let _grow = toks.next();
+            if let Some(second) = toks.next()
+                && let Ok(n) = second.parse::<f32>()
+                && n.is_finite()
+                && n >= 0.0
+            {
+                return n;
+            }
+            1.0
+        }
+    }
+}
+
+/// Resolves `flex-basis` against an optionally definite container main size.
+/// Per CSS Flexbox §9.2.3.A, percentage bases (including `flex: <number>`'s
+/// `0%`) resolve to `content` (`None`) when the container's main size is
+/// indefinite.
+fn flex_basis_definite(
+    style: &Style,
+    font: f32,
+    definite_room: Option<f32>,
+    cx: &Cx,
+) -> Option<f32> {
+    if let Some(room) = definite_room {
+        return flex_basis(style, font, room, cx);
+    }
+    if let Some(fb) = style.flex_basis.as_deref() {
+        let t = fb.trim();
+        if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") || t.contains('%') {
+            return None;
+        }
+        return cx.len(&style.flex_basis, font, 0.0).map(|v| v.max(0.0));
+    }
+    let flex = style.flex.as_deref()?.trim();
+    if matches!(flex, "auto" | "none" | "initial") {
+        return None;
+    }
+    let toks: Vec<&str> = css::words(flex);
+    let basis_tok = match toks.as_slice() {
+        [only] if only.parse::<f32>().is_ok() => return None,
+        [only] => *only,
+        [_, last] if last.parse::<f32>().is_ok() => return None,
+        [_, last] => *last,
+        [_, _, basis, ..] => *basis,
+        [] => return None,
+    };
+    if basis_tok.eq_ignore_ascii_case("auto")
+        || basis_tok.eq_ignore_ascii_case("content")
+        || basis_tok.contains('%')
+    {
+        return None;
+    }
+    css::length(basis_tok, font, 0.0, cx.viewport).map(|v| v.max(0.0))
+}
+
+/// An element's definite `flex-basis` length, if specified (`flex-basis` longhand
+/// or the length component of `flex`). `None` for `auto`/`content`/unset.
+fn flex_basis(style: &Style, font: f32, room: f32, cx: &Cx) -> Option<f32> {
+    if let Some(fb) = style.flex_basis.as_deref() {
+        let t = fb.trim();
+        if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") {
+            return None;
+        }
+        return cx.len(&style.flex_basis, font, room).map(|v| v.max(0.0));
+    }
+    let flex = style.flex.as_deref()?.trim();
+    if matches!(flex, "auto" | "none" | "initial") {
+        return None;
+    }
+    let toks: Vec<&str> = css::words(flex);
+    match toks.as_slice() {
+        [only] => {
+            if only.parse::<f32>().is_ok() {
+                // `flex: <number>` sets `flex-basis: 0%` per CSS Flexbox.
+                Some(0.0)
+            } else {
+                css::length(only, font, room, cx.viewport).map(|v| v.max(0.0))
+            }
+        }
+        [_, last] => {
+            if last.parse::<f32>().is_ok()
+                || last.eq_ignore_ascii_case("auto")
+                || last.eq_ignore_ascii_case("content")
+            {
+                None
+            } else {
+                css::length(last, font, room, cx.viewport).map(|v| v.max(0.0))
+            }
+        }
+        [_, _, basis, ..] => {
+            if basis.eq_ignore_ascii_case("auto") || basis.eq_ignore_ascii_case("content") {
+                None
+            } else {
+                css::length(basis, font, room, cx.viewport).map(|v| v.max(0.0))
+            }
+        }
+        [] => None,
     }
 }
 
@@ -6988,13 +7976,38 @@ thread_local! {
 }
 
 fn clips_overflow(style: &Style) -> bool {
-    [style.overflow.as_deref(), style.overflow_y.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|v| {
-            v.split_whitespace()
-                .any(|t| matches!(t, "hidden" | "clip" | "auto" | "scroll" | "overlay"))
-        })
+    [
+        style.overflow.as_deref(),
+        style.overflow_x.as_deref(),
+        style.overflow_y.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| {
+        v.split_whitespace()
+            .any(|t| matches!(t, "hidden" | "clip" | "auto" | "scroll" | "overlay"))
+    })
+}
+
+fn clip_shape_rounded(shape: &mut egui::Shape, rect: Rect, corners: CornerRadius) {
+    match shape {
+        egui::Shape::Mesh(mesh) => {
+            let clipped = plugin_dom::clip_mesh_rounded(mesh, rect, corners);
+            *shape = egui::Shape::mesh(clipped);
+        }
+        egui::Shape::Rect(rs) => {
+            rs.rect = rs.rect.intersect(rect);
+            if corners != CornerRadius::ZERO {
+                rs.corner_radius = corners;
+            }
+        }
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                clip_shape_rounded(s, rect, corners);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_max_content(v: &Option<String>, vars: &BTreeMap<String, String>) -> bool {
@@ -7756,10 +8769,10 @@ fn draw_box(
     } else if let Some(fill) = fill {
         frame = frame.fill(fill);
     }
-    // `overflow-y: auto|scroll` (or `overflow`): a box of a definite height,
-    // or one held to a `max-height`, scrolls what it holds instead of
-    // growing past it (DownloadManager's About window keeps 440 by 540).
-    let scrolls = style
+    // `overflow-y` / `overflow-x` / `overflow: auto|scroll`: a box of a
+    // definite extent (or `max-width` / `max-height`) scrolls what it holds
+    // instead of growing past it.
+    let scrolls_y = style
         .overflow_y
         .as_deref()
         .or_else(|| {
@@ -7769,11 +8782,21 @@ fn draw_box(
                 .and_then(|o| css::words(o).last().copied())
         })
         .is_some_and(|o| matches!(o.trim(), "auto" | "scroll" | "overlay"));
+    let scrolls_x = style
+        .overflow_x
+        .as_deref()
+        .or_else(|| {
+            style
+                .overflow
+                .as_deref()
+                .and_then(|o| css::words(o).first().copied())
+        })
+        .is_some_and(|o| matches!(o.trim(), "auto" | "scroll" | "overlay"));
     let scroll_height = height.map(|h| match outer_h {
         Some(oh) if oh < block_inset => (oh - bw[0] - bw[2]).max(0.0) * stretch.y,
         _ => h + pads.map_or(0.0, |p| p[0].max(0.0) + p[2].max(0.0)),
     });
-    let scroll = scrolls
+    let scroll = scrolls_y
         .then(|| {
             scroll_height.map(|h| (h, true)).or_else(|| {
                 cx.len(&style.max_height, font, basis)
@@ -7781,6 +8804,16 @@ fn draw_box(
             })
         })
         .flatten();
+    let scroll_x = scrolls_x.then(|| {
+        width
+            .map(|w| (w, true))
+            .or_else(|| {
+                cx.len(&style.max_width, font, ui.available_width())
+                    .map(|m| ((m - bw[1] - bw[3]).max(0.0), false))
+            })
+            .unwrap_or_else(|| (ui.available_width().max(1.0), false))
+    });
+    let scrolls_any = scroll.is_some() || scroll_x.is_some();
     // In CSS Overflow, all four padding sides of a scroll container live
     // inside the scrollport so the scrollbar hugs the padding-box right edge.
     let scroll_pad = if scroll.is_some() {
@@ -7868,7 +8901,21 @@ fn draw_box(
         .align_items
         .as_deref()
         .is_some_and(|a| a.contains("center"));
-    let justify = style.justify_content.as_deref().unwrap_or("").trim();
+    let reversed = display.contains("flex")
+        && style
+            .flex_direction
+            .as_deref()
+            .is_some_and(|d| matches!(d.trim(), "row-reverse" | "column-reverse"));
+    let justify_raw = style.justify_content.as_deref().unwrap_or("").trim();
+    let justify = if reversed {
+        match justify_raw {
+            "" | "flex-start" | "start" | "normal" => "flex-end",
+            "flex-end" | "end" => "flex-start",
+            other => other,
+        }
+    } else {
+        justify_raw
+    };
     // A flex row of a definite height stretches its items to it unless it
     // aligns them otherwise (`stretch` is the default): DownloadManager's
     // window nav runs the window's height, its caption buttons the title
@@ -7976,6 +9023,9 @@ fn draw_box(
                 .unwrap_or(0)
         });
     }
+    if reversed {
+        flow.reverse();
+    }
     // A flex column held to a `max-height`, with no height of its own, is
     // as tall as what it holds up to that: once what it holds would run
     // past it, it is that tall, and its growing items share what its other
@@ -8034,16 +9084,25 @@ fn draw_box(
         .map(|v| css::resolve_vars(v, cx.vars));
     let clips_self = clips_overflow(style) || clip_path_resolved.is_some();
     let clip_for_box = |box_r: Rect| -> (Rect, CornerRadius) {
-        let mut pb = padding_box(box_r);
+        let own_overflow_clip = clips_overflow(style);
+        let mut pb = if own_overflow_clip {
+            padding_box(box_r)
+        } else {
+            box_r
+        };
         let eff_r = radius_resolved.as_deref().map_or(init_radii, |s| {
             parse_corners_f32(s, box_r.width(), box_r.height(), font, cx.viewport)
         });
         let inset_r = |r: f32, side: f32| (r - side).max(0.0).round().clamp(0.0, 255.0) as u8;
-        let mut cc = CornerRadius {
-            nw: inset_r(eff_r[0], bw[0].max(bw[3])),
-            ne: inset_r(eff_r[1], bw[0].max(bw[1])),
-            se: inset_r(eff_r[2], bw[2].max(bw[1])),
-            sw: inset_r(eff_r[3], bw[2].max(bw[3])),
+        let mut cc = if own_overflow_clip {
+            CornerRadius {
+                nw: inset_r(eff_r[0], bw[0].max(bw[3])),
+                ne: inset_r(eff_r[1], bw[0].max(bw[1])),
+                se: inset_r(eff_r[2], bw[2].max(bw[1])),
+                sw: inset_r(eff_r[3], bw[2].max(bw[3])),
+            }
+        } else {
+            CornerRadius::ZERO
         };
         if let Some(cp) = clip_path_resolved.as_deref()
             && let Some((inset_rect, inset_corners)) =
@@ -8162,21 +9221,29 @@ fn draw_box(
         // A border goes over the background picture (custom-fonts' dashed
         // pink border round its gradient).
         let hand_edge = (by_hand && bg.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
+        let box_clip_from = clip_path_resolved.is_some().then(|| {
+            let layer = ui.layer_id();
+            (
+                layer,
+                ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0),
+            )
+        });
         let mut flow_clip_range: Option<(egui::LayerId, usize, usize)> = None;
         let shown = frame
             .show(ui, |ui| {
                 let prev_clipped = CLIPPED_FLOW.with(|c| {
                     c.replace(
-                        clips_self && scroll.is_none() && (width.is_some() || max_width.is_some()),
+                        clips_self && !scrolls_any && (width.is_some() || max_width.is_some()),
                     )
                 });
-                let flow_from = (clips_self && scroll.is_none()).then(|| {
-                    let layer = ui.layer_id();
-                    (
-                        layer,
-                        ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0),
-                    )
-                });
+                let flow_from = (clips_self && (!scrolls_any || clip_path_resolved.is_some()))
+                    .then(|| {
+                        let layer = ui.layer_id();
+                        (
+                            layer,
+                            ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0),
+                        )
+                    });
                 if own_context {
                     drawn |= paint_under(ui, true);
                 }
@@ -8365,14 +9432,16 @@ fn draw_box(
                     ui.available_size()
                 };
                 let offset = asked.as_ref().and_then(|a| a.top);
-                scroll_box(ui, node.id, scroll, style, offset, |ui| {
+                scroll_box(ui, node.id, scroll_x, scroll, style, offset, |ui| {
                     if scroll_pad_y > 0.0 {
                         ui.spacing_mut().item_spacing.y = 0.0;
                     }
                     if scroll_pad[0] > 0.0 {
                         ui.allocate_space(vec2(0.0, scroll_pad[0]));
                     }
-                    let scroll_avail_w = if scroll.is_some() {
+                    let scroll_avail_w = if scroll_x.is_some() {
+                        room.x.max(ui.available_width().min(100_000.0))
+                    } else if scroll.is_some() {
                         ui.available_width().min(room.x)
                     } else {
                         room.x
@@ -8542,14 +9611,15 @@ fn draw_box(
                                     .grid_template_columns
                                     .as_deref()
                                     .and_then(|t| {
-                                        grid_tracks(
+                                        grid_tracks_info(
                                             &css::resolve_vars(t, cx.vars),
                                             ui.available_width(),
+                                            grid_gaps[1],
                                             font,
                                             cx.viewport,
                                         )
                                     })
-                                    .unwrap_or_else(|| vec![Track::Share(1.0)])
+                                    .unwrap_or_else(|| (vec![Track::Share(1.0)], false))
                             });
                             let row_tracks = display
                                 .contains("grid")
@@ -8558,13 +9628,14 @@ fn draw_box(
                                         grid_tracks(
                                             &css::resolve_vars(t, cx.vars),
                                             definite.unwrap_or_else(|| ui.available_height()),
+                                            grid_gaps[0],
                                             font,
                                             cx.viewport,
                                         )
                                     })
                                 })
                                 .flatten();
-                            if let Some(tracks) = &grid {
+                            if let Some((tracks, auto_fit)) = &grid {
                                 let align_raw = style.align_items.as_deref().map(str::trim);
                                 let align = match align_raw {
                                     Some("center") => Align::Center,
@@ -8588,6 +9659,7 @@ fn draw_box(
                                     &flow,
                                     GridSpec {
                                         tracks,
+                                        auto_fit: *auto_fit,
                                         row_tracks: row_tracks.as_deref(),
                                         gaps: grid_gaps,
                                         align,
@@ -8729,27 +9801,37 @@ fn draw_box(
                                         );
                                     }
                                 } else if row && total > 0.0 {
-                                    // Some items grow (AltPlay's `flex: 1` spacer
-                                    // between its status and its buttons): they
-                                    // share what the others, as wide as last frame,
-                                    // leave, so the ones after them stay inside.
+                                    // Some items grow: they share what the
+                                    // non-growing items (sized by `flex-basis`
+                                    // or last frame's width) leave.
                                     let width_id = |c: &VNode| egui::Id::new(("luna-flex-w", c.id));
+                                    let avail_w = ui.available_width();
+                                    let bases: Vec<Option<f32>> = flow
+                                        .iter()
+                                        .map(|c| flex_basis(&c.style, font, avail_w, cx))
+                                        .collect();
                                     let others: f32 = flow
                                         .iter()
                                         .zip(&grows)
-                                        .filter(|(_, g)| **g <= 0.0)
-                                        .map(|(c, _)| {
-                                            ui.data(|d| d.get_temp::<f32>(width_id(c)))
+                                        .zip(&bases)
+                                        .map(|((c, g), b)| {
+                                            if *g <= 0.0 {
+                                                b.or_else(|| {
+                                                    ui.data(|d| d.get_temp::<f32>(width_id(c)))
+                                                })
                                                 .unwrap_or(0.0)
+                                            } else {
+                                                b.unwrap_or(0.0)
+                                            }
                                         })
                                         .sum();
                                     let gaps = gap * flow.len().saturating_sub(1) as f32;
-                                    let free = (ui.available_width() - others - gaps).max(0.0);
-                                    for (child, g) in flow.iter().zip(&grows) {
+                                    let free = (avail_w - others - gaps).max(0.0);
+                                    for ((child, g), b) in flow.iter().zip(&grows).zip(&bases) {
                                         if *g > 0.0
                                             && let Some(part) = item_part(child)
                                         {
-                                            let w = free * g / total;
+                                            let w = b.unwrap_or(0.0) + free * g / total;
                                             let (shown, took) = draw_across(
                                                 ui,
                                                 child,
@@ -8763,7 +9845,7 @@ fn draw_box(
                                             let n = natural_of(ui, child.id).unwrap_or(took);
                                             natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
                                         } else if *g > 0.0 {
-                                            let w = free * g / total;
+                                            let w = b.unwrap_or(0.0) + free * g / total;
                                             let r = ui.allocate_ui_with_layout(
                                                 vec2(w, ui.available_height()),
                                                 Layout::left_to_right(Align::Center),
@@ -8778,6 +9860,27 @@ fn draw_box(
                                                     );
                                                 },
                                             );
+                                            let n = natural_of(ui, child.id)
+                                                .unwrap_or_else(|| r.response.rect.height());
+                                            natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
+                                        } else if let Some(bw_item) = *b
+                                            && child.style.width.is_none()
+                                        {
+                                            let r = ui.allocate_ui_with_layout(
+                                                vec2(bw_item, ui.available_height()),
+                                                Layout::top_down(Align::Min),
+                                                |ui| {
+                                                    ui.set_width(bw_item);
+                                                    draw_given(
+                                                        ui,
+                                                        child,
+                                                        item_stretched(child),
+                                                        inherit,
+                                                        cx,
+                                                    )
+                                                },
+                                            );
+                                            drawn |= r.inner;
                                             let n = natural_of(ui, child.id)
                                                 .unwrap_or_else(|| r.response.rect.height());
                                             natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
@@ -8824,6 +9927,118 @@ fn draw_box(
                                     }
                                 } else if row && wraps(style) {
                                     drawn |= draw_wrapped(ui, &flow, gap, font, inherit, cx);
+                                } else if row
+                                    && display.contains("flex")
+                                    && !flow.is_empty()
+                                    && (flow.iter().any(|c| {
+                                        flex_basis(&c.style, font, ui.available_width(), cx)
+                                            .is_some()
+                                    }) || (width.is_some()
+                                        && flow.iter().any(|c| c.style.flex_shrink.is_some())))
+                                {
+                                    // Non-growing flex row with explicit `flex-basis` or
+                                    // `flex-shrink`: size items by basis/last-frame width
+                                    // and shrink proportionally on overflow.
+                                    let width_id = |c: &VNode| egui::Id::new(("luna-flex-w", c.id));
+                                    let avail_w = ui.available_width();
+                                    let gaps = gap * flow.len().saturating_sub(1) as f32;
+                                    let base_ws: Vec<f32> = flow
+                                        .iter()
+                                        .map(|c| {
+                                            flex_basis(&c.style, font, avail_w, cx)
+                                                .or_else(|| cx.len(&c.style.width, font, avail_w))
+                                                .or_else(|| {
+                                                    ui.data(|d| d.get_temp::<f32>(width_id(c)))
+                                                })
+                                                .unwrap_or(0.0)
+                                        })
+                                        .collect();
+                                    let shrinks: Vec<f32> =
+                                        flow.iter().map(|c| flex_shrink(&c.style)).collect();
+                                    let sum_base: f32 = base_ws.iter().sum();
+                                    let overflow = (sum_base + gaps - avail_w).max(0.0);
+                                    let shrink_weight: f32 =
+                                        base_ws.iter().zip(&shrinks).map(|(b, s)| b * s).sum();
+                                    for ((child, &bw_item), &sh) in
+                                        flow.iter().zip(&base_ws).zip(&shrinks)
+                                    {
+                                        let target_w =
+                                            if overflow > 0.5 && shrink_weight > 0.0 && sh > 0.0 {
+                                                Some(
+                                                    (bw_item
+                                                        - overflow * (bw_item * sh)
+                                                            / shrink_weight)
+                                                        .max(0.0),
+                                                )
+                                            } else if flex_basis(&child.style, font, avail_w, cx)
+                                                .is_some()
+                                                && child.style.width.is_none()
+                                            {
+                                                Some(bw_item)
+                                            } else {
+                                                None
+                                            };
+                                        if let Some(tw) = target_w {
+                                            if let Some(part) = item_part(child) {
+                                                let (shown, took) = draw_across(
+                                                    ui,
+                                                    child,
+                                                    row_h,
+                                                    part,
+                                                    Some(tw),
+                                                    inherit,
+                                                    cx,
+                                                );
+                                                drawn |= shown;
+                                                let n = natural_of(ui, child.id).unwrap_or(took);
+                                                natural_row =
+                                                    Some(natural_row.map_or(n, |r| r.max(n)));
+                                            } else {
+                                                let r = ui.allocate_ui_with_layout(
+                                                    vec2(tw, ui.available_height()),
+                                                    Layout::top_down(Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(tw);
+                                                        draw_given(
+                                                            ui,
+                                                            child,
+                                                            item_stretched(child),
+                                                            inherit,
+                                                            cx,
+                                                        )
+                                                    },
+                                                );
+                                                drawn |= r.inner;
+                                                let n = natural_of(ui, child.id)
+                                                    .unwrap_or_else(|| r.response.rect.height());
+                                                natural_row =
+                                                    Some(natural_row.map_or(n, |r| r.max(n)));
+                                            }
+                                        } else {
+                                            let r = ui.scope(|ui| {
+                                                draw_given(
+                                                    ui,
+                                                    child,
+                                                    item_stretched(child),
+                                                    inherit,
+                                                    cx,
+                                                )
+                                            });
+                                            drawn |= r.inner;
+                                            let used_w = r.response.rect.width();
+                                            let last: Option<f32> =
+                                                ui.data(|d| d.get_temp(width_id(child)));
+                                            if last.is_none_or(|l| (l - used_w).abs() > 0.5) {
+                                                ui.data_mut(|d| {
+                                                    d.insert_temp(width_id(child), used_w)
+                                                });
+                                                plugin_dom::request_frame(ui.ctx());
+                                            }
+                                            let n = natural_of(ui, child.id)
+                                                .unwrap_or_else(|| r.response.rect.height());
+                                            natural_row = Some(natural_row.map_or(n, |r| r.max(n)));
+                                        }
+                                    }
                                 } else {
                                     // A row of a set height that centres its items
                                     // (a backdrop holding a dialog) puts each box in
@@ -8962,13 +10177,27 @@ fn draw_box(
                                                     }
                                                     r.inner
                                                 }
-                                                None => draw_given(
-                                                    ui,
-                                                    child,
-                                                    item_stretched(child),
-                                                    inherit,
-                                                    cx,
-                                                ),
+                                                None => {
+                                                    let basis_h = (!row
+                                                        && display.contains("flex")
+                                                        && child.style.height.is_none())
+                                                    .then(|| {
+                                                        flex_basis_definite(
+                                                            &child.style,
+                                                            font,
+                                                            height,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .flatten();
+                                                    draw_given(
+                                                        ui,
+                                                        child,
+                                                        basis_h.or_else(|| item_stretched(child)),
+                                                        inherit,
+                                                        cx,
+                                                    )
+                                                }
                                             }
                                         };
                                         // An item that stands elsewhere across the
@@ -9076,13 +10305,23 @@ fn draw_box(
             })
             .response;
         let r_box = shown.rect - margin.map_or(Margin::ZERO, margin_of);
+        let self_clip = clip_path_resolved.is_some().then(|| clip_for_box(r_box));
         if let Some((layer, from, to)) = flow_clip_range.take() {
-            let clip_r = padding_box(r_box).intersect(ui.clip_rect());
+            let clip_from = box_clip_from
+                .filter(|(bl, _)| *bl == layer)
+                .map_or(from, |(_, bf)| bf.min(from));
+            let (clip_box, clip_corners) =
+                self_clip.unwrap_or_else(|| (padding_box(r_box), CornerRadius::ZERO));
+            let clip_r = clip_box.intersect(ui.clip_rect());
+            let round_clip = self_clip.is_some() && clip_corners != CornerRadius::ZERO;
             ui.ctx().graphics_mut(|g| {
                 let list = g.entry(layer);
-                for i in from..to {
+                for i in clip_from..to {
                     list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
                         c.clip_rect = c.clip_rect.intersect(clip_r);
+                        if round_clip {
+                            clip_shape_rounded(&mut c.shape, clip_box, clip_corners);
+                        }
                     });
                 }
             });
@@ -9163,6 +10402,11 @@ fn draw_box(
                 let active_clip = OVERFLOW_CLIP.with(|c| c.get());
                 let push_mesh = |mesh: egui::Mesh, out: &mut Vec<egui::Shape>| {
                     let mesh = if let Some((cr, cc)) = active_clip {
+                        plugin_dom::clip_mesh_rounded(&mesh, cr, cc)
+                    } else {
+                        mesh
+                    };
+                    let mesh = if let Some((cr, cc)) = self_clip {
                         plugin_dom::clip_mesh_rounded(&mesh, cr, cc)
                     } else {
                         mesh
@@ -9440,7 +10684,15 @@ fn draw_box(
             .listens
             .iter()
             .any(|l| l == "mousemove" || l == "pointermove");
-        plugin_dom::pointer_over_node(node.id, hit_rect, moves);
+        let pointer_press = node
+            .listens
+            .iter()
+            .any(|l| l == "pointerdown" || l == "pointerup");
+        let mouse_press = node
+            .listens
+            .iter()
+            .any(|l| l == "mousedown" || l == "mouseup");
+        plugin_dom::pointer_over_node_flags(node.id, hit_rect, moves, pointer_press, mouse_press);
     }
     drawn |= fill.is_some() || width.is_some() || height.is_some() || has_url;
     if !drawn {
@@ -9493,6 +10745,13 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     let is_check_or_radio = node.tag == "input"
         && attr(node, "type")
             .is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
+    let is_clickable_input = node.tag == "input"
+        && attr(node, "type").is_some_and(|t| {
+            t.eq_ignore_ascii_case("file")
+                || t.eq_ignore_ascii_case("button")
+                || t.eq_ignore_ascii_case("submit")
+                || t.eq_ignore_ascii_case("reset")
+        });
     // egui gives a press to the last widget laid over the pointer, which is
     // the outermost element (its box is known only after its children
     // drew). A browser aims clicks at the deepest element under the pointer
@@ -9520,7 +10779,7 @@ fn events(ui: &egui::Ui, node: &VNode, response: &egui::Response) {
     if !disabled
         && !is_check_or_radio
         && response.clicked()
-        && (listens("click") || node.tag == "button" || node.tag == "a")
+        && (listens("click") || node.tag == "button" || node.tag == "a" || is_clickable_input)
     {
         plugin_dom::send(target.clone(), "click", data(ui));
     }
@@ -10652,6 +11911,60 @@ fn input(
             }
             (true, Some(response))
         }
+        "color" => {
+            let cur = node
+                .value
+                .as_deref()
+                .and_then(css::color)
+                .unwrap_or(Color32::BLACK);
+            let mut rgb = [cur.r(), cur.g(), cur.b()];
+            let response = ui
+                .add_enabled_ui(!disabled, |ui| {
+                    egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                })
+                .inner;
+            if !disabled && response.changed() {
+                let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                let data = json!({ "value": hex });
+                plugin_dom::send(DomTarget::Node(node.id), "input", data.clone());
+                plugin_dom::send(DomTarget::Node(node.id), "change", data);
+            }
+            (true, Some(response))
+        }
+        "file" => {
+            let chosen = node
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.rsplit(['\\', '/'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(v)
+                });
+            let label = chosen.unwrap_or(if attr(node, "multiple").is_some() {
+                "Choose files…"
+            } else {
+                "Choose file…"
+            });
+            let response = ui.add_enabled(!disabled, egui::Button::new(label));
+            (true, Some(response))
+        }
+        "button" | "submit" | "reset" => {
+            let label = node
+                .value
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .or_else(|| attr(node, "value").filter(|v| !v.is_empty()))
+                .unwrap_or(match kind.as_str() {
+                    "submit" => "Submit",
+                    "reset" => "Reset",
+                    _ => "",
+                });
+            let response = ui.add_enabled(!disabled, egui::Button::new(label));
+            (true, Some(response))
+        }
         "hidden" => (false, None),
         _ => text_input(ui, node, inherit, width, false),
     }
@@ -11113,7 +12426,12 @@ fn text_input(
         // Tab leaves a text area, as in Chromium.
         egui::TextEdit::multiline(&mut text).lock_focus(false)
     } else {
-        egui::TextEdit::singleline(&mut text).return_key(None)
+        let e = egui::TextEdit::singleline(&mut text).return_key(None);
+        if attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+            e.password(true)
+        } else {
+            e
+        }
     };
     // Escape leaves the focus in the field, as in Chromium (egui's would
     // give it up).
@@ -11221,46 +12539,95 @@ fn text_input(
 }
 
 fn select(ui: &mut egui::Ui, node: &VNode, width: Option<f32>) -> (bool, Option<egui::Response>) {
+    enum SelectItem {
+        Group(String),
+        Option {
+            value: String,
+            label: String,
+            disabled: bool,
+            indented: bool,
+        },
+    }
     let disabled = attr(node, "disabled").is_some();
-    let options: Vec<(String, String, bool)> = node
-        .children
-        .iter()
-        .filter(|c| c.tag == "option")
-        .map(|c| {
-            let label = c
-                .text
-                .clone()
-                .or_else(|| c.children.iter().find_map(|t| t.text.clone()))
-                .unwrap_or_default();
-            let value = attr(c, "value")
-                .map(str::to_string)
-                .unwrap_or_else(|| label.clone());
-            let opt_disabled = attr(c, "disabled").is_some();
-            (value, label, opt_disabled)
-        })
-        .collect();
+    let parse_option = |c: &VNode, group_disabled: bool, indented: bool| -> SelectItem {
+        let label = c
+            .text
+            .clone()
+            .or_else(|| c.children.iter().find_map(|t| t.text.clone()))
+            .unwrap_or_default();
+        let value = attr(c, "value")
+            .map(str::to_string)
+            .unwrap_or_else(|| label.clone());
+        let opt_disabled = group_disabled || attr(c, "disabled").is_some();
+        SelectItem::Option {
+            value,
+            label,
+            disabled: opt_disabled,
+            indented,
+        }
+    };
+    let mut items: Vec<SelectItem> = Vec::new();
+    for c in &node.children {
+        if c.tag == "option" {
+            items.push(parse_option(c, false, false));
+        } else if c.tag == "optgroup" {
+            let g_label = attr(c, "label").unwrap_or("").to_string();
+            let g_disabled = attr(c, "disabled").is_some();
+            if !g_label.is_empty() {
+                items.push(SelectItem::Group(g_label));
+            }
+            for o in &c.children {
+                if o.tag == "option" {
+                    items.push(parse_option(o, g_disabled, true));
+                }
+            }
+        }
+    }
     let current = node.value.clone().unwrap_or_default();
-    let shown = options
+    let shown = items
         .iter()
-        .find(|(v, _, _)| *v == current)
-        .map(|(_, l, _)| l.clone())
-        .unwrap_or(current.clone());
+        .find_map(|it| match it {
+            SelectItem::Option { value, label, .. } if *value == current => Some(label.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| current.clone());
     let combo = ui
         .add_enabled_ui(!disabled, |ui| {
             egui::ComboBox::from_id_salt(("luna-select", node.id))
                 .width(width.unwrap_or(120.0))
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    for (value, label, opt_disabled) in &options {
-                        let resp = ui
-                            .add_enabled_ui(!*opt_disabled, |ui| {
-                                ui.selectable_label(*value == current, label)
-                            })
-                            .inner;
-                        if !*opt_disabled && resp.clicked() && *value != current {
-                            let data = json!({ "value": value });
-                            plugin_dom::send(DomTarget::Node(node.id), "input", data.clone());
-                            plugin_dom::send(DomTarget::Node(node.id), "change", data);
+                    for item in &items {
+                        match item {
+                            SelectItem::Group(label) => {
+                                ui.label(egui::RichText::new(label).strong().small().weak());
+                            }
+                            SelectItem::Option {
+                                value,
+                                label,
+                                disabled: opt_disabled,
+                                indented,
+                            } => {
+                                let text = if *indented {
+                                    format!("  {label}")
+                                } else {
+                                    label.clone()
+                                };
+                                let resp = ui
+                                    .add_enabled_ui(!*opt_disabled, |ui| {
+                                        ui.selectable_label(*value == current, text)
+                                    })
+                                    .inner;
+                                if !*opt_disabled && resp.clicked() && *value != current {
+                                    let data = json!({ "value": value });
+                                    plugin_dom::send(
+                                        DomTarget::Node(node.id),
+                                        "input",
+                                        data.clone(),
+                                    );
+                                    plugin_dom::send(DomTarget::Node(node.id), "change", data);
+                                }
+                            }
                         }
                     }
                 })
@@ -19530,6 +20897,63 @@ unloads.add(() => {
         let nested = css::color("rgb(from color-mix(in srgb, #ff0000, #0000ff) r g b / 25%)")
             .expect("nested color-mix origin");
         assert_eq!(nested, Color32::from_rgba_unmultiplied(128, 0, 128, 64));
+
+        // `color(from ...)` across srgb, srgb-linear, display-p3, a98-rgb,
+        // prophoto-rgb, rec2020, xyz-d65, and xyz-d50.
+        let srgb_rel = css::color("color(from #336699 srgb r g b / 50%)").expect("color srgb");
+        assert_eq!(
+            srgb_rel,
+            Color32::from_rgba_unmultiplied(0x33, 0x66, 0x99, 128)
+        );
+
+        let srgb_calc =
+            css::color("color(from #ff8000 srgb calc(r * 0.5) g 0.25 / calc(alpha * 0.5))")
+                .expect("color srgb calc");
+        assert_eq!(
+            srgb_calc,
+            Color32::from_rgba_unmultiplied(128, 128, 64, 128)
+        );
+
+        let lin_rel = css::color("color(from #336699 srgb-linear r g b)").expect("srgb-linear");
+        let [lr, lg, lb, la] = lin_rel.to_srgba_unmultiplied();
+        assert!(
+            (lr as i32 - 0x33).abs() <= 1
+                && (lg as i32 - 0x66).abs() <= 1
+                && (lb as i32 - 0x99).abs() <= 1
+                && la == 255,
+            "{lin_rel:?}"
+        );
+
+        for space in ["display-p3", "a98-rgb", "prophoto-rgb", "rec2020"] {
+            let expr = format!("color(from #336699 {space} r g b / 75%)");
+            let rt =
+                css::color(&expr).unwrap_or_else(|| panic!("color(from ...) failed for {space}"));
+            let [r, g, b, a] = rt.to_srgba_unmultiplied();
+            assert!(
+                (r as i32 - 0x33).abs() <= 2
+                    && (g as i32 - 0x66).abs() <= 2
+                    && (b as i32 - 0x99).abs() <= 2
+                    && (a as i32 - 191).abs() <= 1,
+                "round-trip mismatch for {space}: got {rt:?}"
+            );
+        }
+
+        for space in ["xyz", "xyz-d65", "xyz-d50"] {
+            let expr = format!("color(from #336699 {space} x y z)");
+            let rt =
+                css::color(&expr).unwrap_or_else(|| panic!("color(from ...) failed for {space}"));
+            let [r, g, b, a] = rt.to_srgba_unmultiplied();
+            assert!(
+                (r as i32 - 0x33).abs() <= 2
+                    && (g as i32 - 0x66).abs() <= 2
+                    && (b as i32 - 0x99).abs() <= 2
+                    && a == 255,
+                "round-trip mismatch for {space}: got {rt:?}"
+            );
+        }
+
+        // Unknown space in `color(from ...)` must fail cleanly.
+        assert_eq!(css::color("color(from #ff0000 bogus-space r g b)"), None);
     }
 
     #[test]
@@ -19564,5 +20988,99 @@ unloads.add(() => {
         let (empty, _) = css::parse_clip_path_inset("inset(60%)", host, 14.0, [1280.0, 800.0])
             .expect("collapsing inset");
         assert_eq!(empty, Rect::NOTHING);
+    }
+
+    #[test]
+    fn grid_auto_fill_minmax_and_placement() {
+        let cols = grid_columns(
+            "repeat(auto-fill, minmax(180px, 1fr))",
+            600.0,
+            10.0,
+            16.0,
+            [1280.0, 800.0],
+            &[],
+        )
+        .expect("auto-fill grid");
+        assert_eq!(cols.len(), 3);
+        for w in cols {
+            assert!((w - 580.0 / 3.0).abs() < 0.05, "unexpected width {w}");
+        }
+
+        let constrained = grid_columns(
+            "minmax(200px, 1fr) minmax(50px, 1fr)",
+            300.0,
+            0.0,
+            16.0,
+            [1280.0, 800.0],
+            &[],
+        )
+        .expect("minmax min preserved");
+        assert_eq!(constrained, vec![200.0, 100.0]);
+
+        assert_eq!(
+            parse_grid_placement(Some("1 / -1"), 4),
+            GridPlacement {
+                start: Some(0),
+                span: 4
+            }
+        );
+        assert_eq!(
+            parse_grid_placement(Some("span 2"), 4),
+            GridPlacement {
+                start: None,
+                span: 2
+            }
+        );
+        assert_eq!(
+            parse_grid_placement(Some("2 / 4"), 4),
+            GridPlacement {
+                start: Some(1),
+                span: 2
+            }
+        );
+    }
+
+    #[test]
+    fn flex_longhands_and_margin_auto_helpers() {
+        let vars = BTreeMap::new();
+        let keyframes = BTreeMap::new();
+        let cx = Cx {
+            vars: &vars,
+            viewport: [1280.0, 800.0],
+            keyframes: &keyframes,
+        };
+        let s = Style {
+            flex_grow: Some("2".into()),
+            flex_shrink: Some("0".into()),
+            flex_basis: Some("180px".into()),
+            ..Style::default()
+        };
+        assert_eq!(flex_grow(&s), 2.0);
+        assert_eq!(flex_shrink(&s), 0.0);
+        assert_eq!(flex_basis(&s, 14.0, 600.0, &cx), Some(180.0));
+
+        let shorthand = Style {
+            flex: Some("0 0 120px".into()),
+            ..Style::default()
+        };
+        assert_eq!(flex_grow(&shorthand), 0.0);
+        assert_eq!(flex_shrink(&shorthand), 0.0);
+        assert_eq!(flex_basis(&shorthand, 14.0, 600.0, &cx), Some(120.0));
+
+        assert_eq!(
+            margin_sides_auto(&Style {
+                margin: Some("auto".into()),
+                ..Style::default()
+            }),
+            [true, true, true, true]
+        );
+        assert_eq!(
+            margin_sides_auto(&Style {
+                margin: Some("0 auto".into()),
+                margin_left: Some("12px".into()),
+                ..Style::default()
+            }),
+            [false, true, false, false]
+        );
     }
 }

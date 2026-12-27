@@ -14,9 +14,9 @@ use crate::util;
 use egui::{Rect, Sense, pos2, vec2};
 
 use super::collection::{
-    Actions, HERO_TOP, HeaderButtons, Table, actions_row, allocate_header, captioned_button,
-    clear_button_style, header_action, header_fit, header_pill_width, remember_table_items,
-    set_button_style, table, table_items_hit,
+    Actions, HERO_TOP, HeaderButtons, Table, actions_row, allocate_header, clear_button_style,
+    header_action, header_fit, header_pill_width, remember_table_items, set_button_style, table,
+    table_items_hit,
 };
 use super::skeleton;
 use super::widgets::{self, TrackRow};
@@ -35,15 +35,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
     // The account's own artist: TIDAL's own profile (see `own_profile`).
     let own = app.own_artist_id() == Some(id);
     if own {
-        own_profile_needs(app);
+        super::own_profile::ensure_needs(app);
     }
     match &page.artist {
         Loadable::Loaded(artist) if own => {
-            let content = OwnProfile::of(app, &page);
-            artist_hero_own(app, ui, artist, followers_count(&page, artist), true);
-            let used = own_bio(app, ui, id, &page);
-            own_actions(app, ui, artist, used, &content);
-            own_profile(app, ui, id, &content);
+            super::own_profile::show(app, ui, id, artist, &page);
         }
         Loadable::Loaded(artist) => {
             artist_hero(app, ui, artist, followers_count(&page, artist));
@@ -278,11 +274,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     ui.add_space(20.0);
 
                     // Playlists: TIDAL's editorial playlists featuring the artist.
-                    let playlists: Vec<crate::api::models::Playlist> = page
+                    let playlists = page
                         .modules
                         .get()
-                        .map(|modules| modules.playlists.clone())
-                        .unwrap_or_default();
+                        .map_or(&[][..], |modules| modules.playlists.as_slice());
                     if !playlists.is_empty() {
                         let title = gettext(locale, "Playlists");
                         let view_all = gettext(locale, "View all");
@@ -296,7 +291,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             &title,
                             overflows.then_some(view_all.as_ref()),
                             |ui| {
-                                for playlist in &playlists {
+                                for playlist in playlists {
                                     playlist_card(app, ui, playlist);
                                 }
                             },
@@ -311,7 +306,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     }
 
                     // Videos.
-                    let videos: Vec<crate::api::models::Video> = page.videos.items.clone();
+                    let videos = &page.videos.items;
                     if !videos.is_empty() {
                         let title = gettext(locale, "Videos");
                         let view_all = gettext(locale, "View all");
@@ -326,8 +321,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             overflows.then_some(view_all.as_ref()),
                             sizing,
                             |ui| {
-                                for video in &videos {
-                                    super::videos::shelf_card(app, ui, video, &videos, None);
+                                for video in videos {
+                                    super::videos::shelf_card(app, ui, video, videos, None);
                                 }
                             },
                         );
@@ -388,14 +383,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                         app.actions
                                             .push(Action::Open(Page::Artist(artist.id.clone())));
                                     }
-                                    egui::Popup::context_menu(&card.response)
-                                        .id(widgets::menu_id(
+                                    widgets::show_context_menu(
+                                        &card.response,
+                                        Some(widgets::menu_id(
                                             ui,
                                             "related-artist-menu",
                                             &artist.uri,
-                                        ))
-                                        .frame(widgets::menu_frame(&palette))
-                                        .show(|ui| widgets::artist_menu(ui, app, artist));
+                                        )),
+                                        palette,
+                                        |ui| widgets::artist_menu(ui, app, artist),
+                                    );
                                 }
                             },
                         );
@@ -409,11 +406,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
 
                     // Credits: the tracks the artist is credited on, with the
                     // BPM and key columns where TIDAL has analysed them.
-                    let credits: Vec<crate::api::models::Track> = page
+                    let credits = page
                         .modules
                         .get()
-                        .map(|modules| modules.credits.clone())
-                        .unwrap_or_default();
+                        .map_or(&[][..], |modules| modules.credits.as_slice());
                     if !credits.is_empty() {
                         ui.add_space(20.0);
                         let (heading, _) = ui.allocate_exact_size(
@@ -477,7 +473,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                             ui,
                             &Page::Artist(id.to_string()),
                             "credits",
-                            &credits,
+                            credits,
                             5,
                         );
                         ui.add_space(40.0);
@@ -555,7 +551,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
 
 /// How many people follow the artist: the OpenAPI count once it arrived,
 /// else whatever the artist itself carries.
-fn followers_count(page: &crate::model::ArtistPage, artist: &Artist) -> Option<u64> {
+pub(super) fn followers_count(page: &crate::model::ArtistPage, artist: &Artist) -> Option<u64> {
     match &page.followers {
         Loadable::Loaded(Some(count)) => Some(*count),
         _ => artist.followers.as_ref().map(|followers| followers.total),
@@ -594,7 +590,7 @@ fn artist_hero(app: &mut App, ui: &mut egui::Ui, artist: &Artist, followers: Opt
 
 /// [`artist_hero`]; on the account's own profile (`own`) the count reads
 /// as TIDAL's own profile says it, "2 fans".
-fn artist_hero_own(
+pub(super) fn artist_hero_own(
     app: &mut App,
     ui: &mut egui::Ui,
     artist: &Artist,
@@ -663,7 +659,12 @@ const ARTIST_NAME_TOP: f32 = 253.0;
 /// 80 %, at most 680 wide, two lines ending in an ellipsis with "Read more"
 /// under them. Links in it are underlined and open their artist or album.
 /// Returns the height it took.
-fn artist_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::ArtistPage) -> f32 {
+pub(super) fn artist_bio(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: &str,
+    page: &crate::model::ArtistPage,
+) -> f32 {
     let Loadable::Loaded(Some(bio)) = &page.bio else {
         return 0.0;
     };
@@ -1105,9 +1106,9 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 None,
             )
         {
-            crate::ui::widgets::menu_popup(&more)
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| widgets::artist_menu(ui, app, artist));
+            widgets::show_menu_popup(&more, None, palette, |ui| {
+                widgets::artist_menu(ui, app, artist);
+            });
         }
         if fit.share
             && let Some(share) = header_action(
@@ -1119,10 +1120,10 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
                 None,
             )
         {
-            let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-            crate::ui::widgets::menu_popup(&share)
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
+            widgets::show_menu_popup(&share, None, palette, |ui| {
+                let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
+                super::menus::share_items(ui, app, &artist.uri, &opts);
+            });
         }
         if fit.keeps_all()
             && header_action(
@@ -1163,7 +1164,7 @@ fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist, bio_height:
 }
 
 /// From the fan count to the controls (TIDAL: 473 − 382).
-const ARTIST_CONTROLS_GAP: f32 = 92.0;
+pub(super) const ARTIST_CONTROLS_GAP: f32 = 92.0;
 
 /// The artist's releases as TIDAL shows them: Albums, EPs & Singles,
 /// Compilations and Appears on, each a shelf of its own, skipped when empty.
@@ -1296,7 +1297,7 @@ fn section_module(section: ArtistSection) -> &'static str {
 }
 
 /// One release on a discography shelf: TIDAL's card with the year under it.
-fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
+pub(super) fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
     let palette = app.palette;
     let subtitle = format!(
         "{} • {}",
@@ -1355,15 +1356,16 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         pick_image(&album.images, 64),
     );
     if let Some(more) = &card.more {
-        widgets::menu_popup(more)
-            .id(more_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| widgets::album_menu(ui, app, album));
+        widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+            widgets::album_menu(ui, app, album);
+        });
     }
-    egui::Popup::context_menu(&card.response)
-        .id(widgets::menu_id(ui, "discography-menu", &album.uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::album_menu(ui, app, album));
+    widgets::show_context_menu(
+        &card.response,
+        Some(widgets::menu_id(ui, "discography-menu", &album.uri)),
+        palette,
+        |ui| widgets::album_menu(ui, app, album),
+    );
 }
 
 /// TIDAL's artist backdrop behind the header and the page's top: the
@@ -1372,15 +1374,26 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
 /// by 60 %; all of them fade to the page colour over the 480 points of the
 /// header, which TIDAL also blurs at its foot (not painted here).
 pub fn backdrop(app: &mut App, ui: &mut egui::Ui, page: Rect, id: &str) {
+    let own_studio_url = (app.own_artist_id() == Some(id))
+        .then(|| {
+            app.studio
+                .home
+                .get()
+                .and_then(|home| home.banner_url.as_deref().or(home.avatar_url.as_deref()))
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
     let artist = app
         .artist_pages
         .get(id)
         .and_then(|page| page.artist.get())
         .or_else(|| app.known_artist(id));
-    let Some(url) = artist.and_then(|artist| pick_image(&artist.images, app.art_px(575.0))) else {
+    let Some(url) = own_studio_url.or_else(|| {
+        artist.and_then(|artist| pick_image(&artist.images, app.art_px(575.0)).map(str::to_string))
+    }) else {
         return;
     };
-    let url = url.to_string();
     let mut palette = app.palette;
     palette.window = portrait_fade(palette.window);
     ui.data_mut(|d| d.insert_temp(backdrop_top_id(), page.top()));
@@ -1532,7 +1545,7 @@ fn controls_extent_id(id: &str) -> egui::Id {
 /// Records the scroll-invariant distance from the page backdrop's top to just
 /// past `pill_rect`, so `backdrop()` can keep the dark portrait veil extending
 /// cleanly past the header actions on light/gradient themes.
-fn note_controls_extent(ui: &egui::Ui, id: &str, pill_rect: Rect) {
+pub(super) fn note_controls_extent(ui: &egui::Ui, id: &str, pill_rect: Rect) {
     let Some(top) = ui.data(|d| d.get_temp::<f32>(backdrop_top_id())) else {
         return;
     };
@@ -1592,7 +1605,6 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let locale = app.locale;
     let mut generation = page.generation;
     let revision = page.tracks.revision;
-    let mut tracks = page.tracks.items.clone();
     let loading = page.tracks.loading || !page.tracks.loaded_once;
     let error = page.tracks.error.clone();
     let can_load_more = page.tracks.can_load_more();
@@ -1601,10 +1613,9 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let own = app.own_artist_id() == Some(id);
     let title = if own {
         if let Some(artist_page) = app.artist_pages.get(id) {
-            let albums = OwnProfile::of(app, artist_page).albums;
-            tracks = uploaded_tracks(&tracks, &albums);
+            let albums_len = OwnProfile::of(app, artist_page).albums.len();
             // The rows follow the albums too.
-            generation ^= (albums.len() as u64 + 1) << 48;
+            generation ^= (albums_len as u64 + 1) << 48;
         }
         gettext(locale, "Uploaded tracks")
     } else {
@@ -1635,10 +1646,28 @@ pub fn top_tracks(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let items = match table_items_hit(app, &key, generation, revision, names) {
         Some(items) => items,
         None => {
-            let rows = tracks
-                .iter()
-                .map(|track| (PlayableItem::Track(track.clone()), None, None))
-                .collect();
+            let rows = if own && let Some(artist_page) = app.artist_pages.get(id) {
+                let albums = OwnProfile::of(app, artist_page).albums;
+                let source = app
+                    .artist_top_pages
+                    .get(id)
+                    .map_or(&[][..], |page| page.tracks.items.as_slice());
+                uploaded_tracks(source, &albums)
+                    .into_iter()
+                    .map(|track| (PlayableItem::Track(track), None, None))
+                    .collect()
+            } else {
+                app.artist_top_pages
+                    .get(id)
+                    .map(|page| {
+                        page.tracks
+                            .items
+                            .iter()
+                            .map(|track| (PlayableItem::Track(track.clone()), None, None))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             remember_table_items(app, key.clone(), generation, revision, names, rows)
         }
     };
@@ -1729,9 +1758,23 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
         }
     }
     ui.add_space(24.0);
-    let Some(page) = app.artist_pages.get(id) else {
+    let Some(page) = app.artist_pages.remove(id) else {
         return;
     };
+    section_body(app, ui, section, key, &title, &page);
+    app.artist_pages.insert(id.to_string(), page);
+}
+
+fn section_body(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    section: ArtistSection,
+    key: Page,
+    title: &str,
+    page: &crate::model::ArtistPage,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
     let (loading, error, can_load, empty) = match section {
         ArtistSection::Playlists | ArtistSection::Credits => {
             fn failed<T>(load: &Loadable<T>) -> Option<String> {
@@ -1787,11 +1830,10 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
     };
     match section {
         ArtistSection::Videos => {
-            let videos = page.videos.items.clone();
-            super::videos::grid(app, ui, &videos, None);
+            super::videos::grid(app, ui, &page.videos.items, None);
         }
         ArtistSection::Playlists => {
-            let playlists = page.playlists_all.get().cloned().unwrap_or_default();
+            let playlists = page.playlists_all.get().map_or(&[][..], Vec::as_slice);
             widgets::virtual_collection_cards(ui, playlists.len(), 102.0, |ui, index| {
                 let playlist = &playlists[index];
                 let context_here = app.playing_context_is(playlist.uri.as_str());
@@ -1832,24 +1874,24 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     pick_image(&playlist.images, 64),
                 );
                 if let Some(more) = &card.more {
-                    widgets::menu_popup(more)
-                        .id(more_id)
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| widgets::playlist_menu(ui, app, playlist));
+                    widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+                        widgets::playlist_menu(ui, app, playlist);
+                    });
                 }
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "section-playlist-menu", &playlist.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::playlist_menu(ui, app, playlist));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "section-playlist-menu", &playlist.uri)),
+                    palette,
+                    |ui| widgets::playlist_menu(ui, app, playlist),
+                );
             });
         }
         ArtistSection::Credits => {
-            let credits = page.credits_all.get().cloned().unwrap_or_default();
-            let count = credits.len();
-            track_table(app, ui, &key, "credits", &credits, count);
+            let credits = page.credits_all.get().map_or(&[][..], Vec::as_slice);
+            track_table(app, ui, &key, "credits", credits, credits.len());
         }
         ArtistSection::Related => {
-            let related = page.related.get().cloned().unwrap_or_default();
+            let related = page.related.get().map_or(&[][..], Vec::as_slice);
             widgets::virtual_collection_cards(ui, related.len(), 74.0, |ui, index| {
                 let artist = &related[index];
                 let context_here = app.playing_context_is(artist.uri.as_str());
@@ -1872,16 +1914,18 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     artist.uri.clone(),
                     Page::Artist(artist.id.clone()),
                 );
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "section-artist-menu", &artist.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::artist_menu(ui, app, artist));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "section-artist-menu", &artist.uri)),
+                    palette,
+                    |ui| widgets::artist_menu(ui, app, artist),
+                );
             });
         }
         _ => {
             let releases = section_releases(page, section);
             widgets::virtual_collection_cards(ui, releases.len(), 102.0, |ui, index| {
-                let album = &releases[index];
+                let album = releases[index];
                 let subtitle =
                     crate::api::models::join_names(album.artists.iter().map(|a| a.name.as_str()));
                 let context_here = app.playing_context_is(album.uri.as_str());
@@ -1921,15 +1965,16 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
                     pick_image(&album.images, 64),
                 );
                 if let Some(more) = &card.more {
-                    widgets::menu_popup(more)
-                        .id(more_id)
-                        .frame(widgets::menu_frame(&palette))
-                        .show(|ui| widgets::album_menu(ui, app, album));
+                    widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+                        widgets::album_menu(ui, app, album);
+                    });
                 }
-                egui::Popup::context_menu(&card.response)
-                    .id(widgets::menu_id(ui, "section-album-menu", &album.uri))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::album_menu(ui, app, album));
+                widgets::show_context_menu(
+                    &card.response,
+                    Some(widgets::menu_id(ui, "section-album-menu", &album.uri)),
+                    palette,
+                    |ui| widgets::album_menu(ui, app, album),
+                );
             });
         }
     }
@@ -1942,7 +1987,7 @@ pub fn section(app: &mut App, ui: &mut egui::Ui, id: &str, section: ArtistSectio
         error,
         can_load,
         empty,
-        &title,
+        title,
         &empty_message,
         empty_icon,
     );
@@ -1967,7 +2012,7 @@ fn section_empty_state(
 
 /// The releases a section lists: every version TIDAL's page lists, in its
 /// order.
-fn section_releases(page: &crate::model::ArtistPage, section: ArtistSection) -> Vec<Album> {
+fn section_releases(page: &crate::model::ArtistPage, section: ArtistSection) -> Vec<&Album> {
     let Some(list) = section
         .filter()
         .and_then(|filter| page.albums.get(filter.groups()))
@@ -1977,7 +2022,6 @@ fn section_releases(page: &crate::model::ArtistPage, section: ArtistSection) -> 
     list.items
         .iter()
         .filter(|album| section.lists(album.album_type.as_deref()))
-        .cloned()
         .collect()
 }
 
@@ -2168,7 +2212,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
         let ui = &mut right;
         ui.spacing_mut().item_spacing.x = 0.0;
         super::collection::set_button_width(ui, fit.button_width, fit.labels);
-        own_buttons(app, ui, &artist, fit.share, true);
+        super::own_profile::own_buttons(app, ui, &artist, fit.share, true);
         if !content.tracks.is_empty() {
             let shuffle = super::collection::captioned_button(
                 ui,
@@ -2184,7 +2228,7 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
                 &gettext(locale, "Play"),
             )
             .clicked();
-            own_play(app, &artist, content, play, shuffle);
+            super::own_profile::own_play(app, &artist, content, play, shuffle);
         }
         super::collection::clear_button_style(ui);
     } else {
@@ -2195,17 +2239,17 @@ pub fn sticky_header(app: &mut App, ui: &mut egui::Ui, area: Rect, id: &str, scr
             pinned_button(ui, test, icon, caption, palette.text)
         };
         if let Some(more) = button(ui, "more-button", Icon::Ellipsis, &gettext(locale, "More")) {
-            crate::ui::widgets::menu_popup(&more)
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| widgets::artist_menu(ui, app, &artist));
+            widgets::show_menu_popup(&more, None, palette, |ui| {
+                widgets::artist_menu(ui, app, &artist);
+            });
         }
         if fit.share
             && let Some(share) = button(ui, "share-button", Icon::Share, &gettext(locale, "Share"))
         {
-            let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-            crate::ui::widgets::menu_popup(&share)
-                .frame(widgets::menu_frame(&palette))
-                .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
+            widgets::show_menu_popup(&share, None, palette, |ui| {
+                let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
+                super::menus::share_items(ui, app, &artist.uri, &opts);
+            });
         }
         if button(
             ui,
@@ -2292,7 +2336,11 @@ fn pinned_button(
 }
 
 /// A playlist card on the artist page: the playlist and its curator.
-fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models::Playlist) {
+pub(super) fn playlist_card(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    playlist: &crate::api::models::Playlist,
+) {
     let palette = app.palette;
     let context_here = app.playing_context_is(playlist.uri.as_str());
     let playing_here = context_here && app.believed_playing();
@@ -2344,15 +2392,16 @@ fn playlist_card(app: &mut App, ui: &mut egui::Ui, playlist: &crate::api::models
         pick_image(&playlist.images, 64),
     );
     if let Some(more) = &card.more {
-        widgets::menu_popup(more)
-            .id(more_id)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| widgets::playlist_menu(ui, app, playlist));
+        widgets::show_menu_popup(more, Some(more_id), palette, |ui| {
+            widgets::playlist_menu(ui, app, playlist);
+        });
     }
-    egui::Popup::context_menu(&card.response)
-        .id(widgets::menu_id(ui, "artist-playlist-menu", &playlist.uri))
-        .frame(widgets::menu_frame(&palette))
-        .show(|ui| widgets::playlist_menu(ui, app, playlist));
+    widgets::show_context_menu(
+        &card.response,
+        Some(widgets::menu_id(ui, "artist-playlist-menu", &playlist.uri)),
+        palette,
+        |ui| widgets::playlist_menu(ui, app, playlist),
+    );
 }
 
 /// Renders up to `limit` artist track rows with Shift/Ctrl/Cmd multi-select.
@@ -2420,7 +2469,7 @@ fn render_selectable_rows(
 
 /// A table of tracks as the artist page shows them: cover, title, album,
 /// time, and BPM and key where TIDAL has them. The first `limit` rows.
-fn track_table(
+pub(super) fn track_table(
     app: &mut App,
     ui: &mut egui::Ui,
     page: &Page,
@@ -2478,249 +2527,15 @@ fn track_table(
 
 // ---- the account's own profile -------------------------------------------
 //
-// TIDAL shows the signed-in account's profile as the page of the artist it
-// uploads as (`artistId`): the same header, with Edit for Follow, "Add bio"
-// where there is no biography, Play and Shuffle only when there is
-// something to play, then the uploaded albums, the songs on them
-// ("Uploaded tracks") and the account's public playlists, or "Your profile
-// is empty" when there is none of these.
+// TIDAL 2.49.0's own profile lives in `super::own_profile`. Re-export the
+// helpers other modules and tests expect from `artist`.
 
-/// Where TIDAL's web player edits the artist's profile (name, picture,
-/// bio and links): the artist page with `edit-profile=true` opens that
-/// dialog for its owner. Tidalfast sends no profile writes of its own.
-pub(crate) fn edit_profile_url(artist_id: &str) -> String {
-    format!("https://tidal.com/artist/{artist_id}?edit-profile=true")
-}
-
-/// What the account's own profile lists.
-pub(crate) struct OwnProfile {
-    /// The uploaded albums (TIDAL's "Albums"; its singles stay off the
-    /// profile, as they do on TIDAL's).
-    pub albums: Vec<Album>,
-    /// The songs on those albums, most played first.
-    pub tracks: Vec<crate::api::models::Track>,
-    /// The account's public playlists.
-    pub playlists: Vec<crate::api::models::Playlist>,
-    /// Some of it is still on its way.
-    pub loading: bool,
-}
-
-impl OwnProfile {
-    pub(crate) fn of(app: &App, page: &crate::model::ArtistPage) -> Self {
-        let list = page.albums.get(DiscographyFilter::Albums.groups());
-        let albums: Vec<Album> = list
-            .map(|list| {
-                list.items
-                    .iter()
-                    .filter(|album| album.album_type.as_deref() != Some("compilation"))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let tracks = match &page.top_tracks {
-            Loadable::Loaded(tracks) => uploaded_tracks(tracks, &albums),
-            _ => Vec::new(),
-        };
-        let profile = app.user_id().and_then(|user| app.profiles.get(user));
-        let playlists = profile
-            .and_then(Loadable::get)
-            .map(|profile| profile.playlists.clone())
-            .unwrap_or_default();
-        let loading = list.is_none_or(|list| !list.loaded_once && list.error.is_none())
-            || matches!(page.top_tracks, Loadable::Loading | Loadable::NotLoaded)
-            || profile.is_some_and(Loadable::is_loading);
-        Self {
-            albums,
-            tracks,
-            playlists,
-            loading,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.albums.is_empty() && self.tracks.is_empty() && self.playlists.is_empty()
-    }
-}
-
-/// The songs of `tracks` that are on one of `albums`: TIDAL's "Uploaded
-/// tracks". The artist's top tracks also list the songs of its unlisted
-/// singles and private releases, which TIDAL's profile leaves out.
-pub(crate) fn uploaded_tracks(
-    tracks: &[crate::api::models::Track],
-    albums: &[Album],
-) -> Vec<crate::api::models::Track> {
-    tracks
-        .iter()
-        .filter(|track| {
-            track.album.as_ref().is_some_and(|album| {
-                !album.id.is_empty() && albums.iter().any(|shown| shown.id == album.id)
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The own profile also lists the account's public playlists, which come
-/// with its profile: read it when the artist page opened first.
-fn own_profile_needs(app: &mut App) {
-    if let Some(user) = app.user_id().map(str::to_string)
-        && !app.profiles.contains_key(&user)
-    {
-        app.ensure_loaded(Page::Profile(user));
-    }
-}
-
-/// "2 fans": the count on TIDAL's own profile.
-pub fn fans_label(locale: crate::i18n::Locale, count: u64) -> String {
-    ngettext(
-        locale,
-        // Translators: {count} is how many people follow the user's own
-        // artist profile, such as 2.
-        "{count} fan",
-        "{count} fans",
-        u32::try_from(count).unwrap_or(u32::MAX),
-    )
-    .replace("{count}", &util::format_compact_count(count))
-}
-
-/// The biography, or TIDAL's "Add bio" where there is none.
-fn own_bio(app: &mut App, ui: &mut egui::Ui, id: &str, page: &crate::model::ArtistPage) -> f32 {
-    if matches!(&page.bio, Loadable::Loaded(Some(_))) {
-        return artist_bio(app, ui, id, page);
-    }
-    if !matches!(&page.bio, Loadable::Loaded(None) | Loadable::Failed(_)) {
-        return 0.0;
-    }
-    let top = ui.cursor().top();
-    ui.add_space(4.0);
-    let label = gettext(app.locale, "Add bio");
-    if theme::link(ui, label.as_ref(), theme::semibold(14.0), app.palette.text).clicked() {
-        app.actions.push(Action::OpenUrl(edit_profile_url(id)));
-    }
-    ui.cursor().top() - top
-}
-
-/// TIDAL's own-profile controls: Play and Shuffle at the left when there
-/// are uploaded songs, and Edit, Share and More at the right (no Follow:
-/// it is the account's own artist).
-fn own_actions(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    artist: &Artist,
-    bio_height: f32,
-    content: &OwnProfile,
-) {
-    let palette = app.palette;
-    let locale = app.locale;
-    ui.add_space((ARTIST_CONTROLS_GAP - bio_height).max(16.0));
-    let playable = !content.tracks.is_empty();
-    // Edit, Share and More; narrow, Edit (and More).
-    let set = HeaderButtons {
-        all: 3,
-        more: true,
-        share: true,
-        credits: false,
-        first: true,
-    };
-    let fit = header_fit(ui.available_width(), playable, set, false);
-    let pill_rect = allocate_header(ui, &fit);
-    note_controls_extent(ui, &artist.id, pill_rect);
-    let btn_rect = pill_rect;
-    if playable {
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(pill_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let row = &mut child;
-        row.spacing_mut().item_spacing.x = fit.pill_gap;
-        let play = header_pill_width(
-            row,
-            &palette,
-            Icon::PlayFilled,
-            &gettext(locale, "Play"),
-            true,
-            fit.pill_w,
-        );
-        let shuffle = header_pill_width(
-            row,
-            &palette,
-            Icon::Shuffle,
-            &gettext(locale, "Shuffle"),
-            false,
-            fit.pill_w,
-        );
-        own_play(app, artist, content, play.clicked(), shuffle.clicked());
-    }
-    let mut right = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(btn_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    set_button_style(&right, &fit);
-    {
-        let ui = &mut right;
-        ui.spacing_mut().item_spacing.x = fit.btn_gap;
-        own_buttons(app, ui, artist, fit.share, fit.keeps_more());
-    }
-    clear_button_style(&right);
-    ui.add_space(40.0);
-}
-
-/// Play plays the uploaded songs in order; Shuffle plays them shuffled.
-fn own_play(app: &mut App, artist: &Artist, content: &OwnProfile, play: bool, shuffle: bool) {
-    if !(play || shuffle) || content.tracks.is_empty() {
-        return;
-    }
-    let uris: Arc<[String]> = content
-        .tracks
-        .iter()
-        .map(|track| track.uri.clone())
-        .collect::<Vec<_>>()
-        .into();
-    if shuffle {
-        app.actions.push(Action::ShufflePlayView {
-            uris,
-            context_uri: artist.uri.clone(),
-        });
-    } else {
-        let first = uris[0].clone();
-        app.actions.push(Action::PlayFromRow {
-            context: RowContext::Uris(uris),
-            uri: first,
-            index: 0,
-        });
-    }
-}
-
-/// More, Share and Edit, drawn right to left. TIDAL's Report is left out:
-/// on the own profile it reports inaccurate releases, through calls not
-/// known here.
-fn own_buttons(app: &mut App, ui: &mut egui::Ui, artist: &Artist, share: bool, more: bool) {
-    let palette = app.palette;
-    let locale = app.locale;
-    if more {
-        let more = captioned_button(ui, &palette, Icon::Ellipsis, &gettext(locale, "More"));
-        crate::ui::widgets::menu_popup(&more)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| widgets::artist_menu(ui, app, artist));
-    }
-    if share {
-        let share = captioned_button(ui, &palette, Icon::Share, &gettext(locale, "Share"));
-        let opts = super::menus::ShareOpts::for_uri(&artist.uri, false);
-        crate::ui::widgets::menu_popup(&share)
-            .frame(widgets::menu_frame(&palette))
-            .show(|ui| super::menus::share_items(ui, app, &artist.uri, &opts));
-    }
-    if captioned_button(ui, &palette, Icon::Pencil, &gettext(locale, "Edit")).clicked() {
-        app.actions
-            .push(Action::OpenUrl(edit_profile_url(&artist.id)));
-    }
-}
+pub use super::own_profile::fans_label;
+pub(crate) use super::own_profile::{OwnProfile, uploaded_tracks};
 
 /// A section heading at TIDAL's 19 points with "View all" at the right;
 /// answers whether View all was clicked.
-fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, id_key: &str) -> bool {
+pub(super) fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, id_key: &str) -> bool {
     let palette = app.palette;
     let (heading, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
@@ -2761,82 +2576,6 @@ fn heading_view_all(app: &App, ui: &mut egui::Ui, title: &str, id_key: &str) -> 
         color,
     );
     response.clicked()
-}
-
-/// The body of the account's own profile: Albums, Uploaded tracks and
-/// Playlists, or TIDAL's empty profile.
-fn own_profile(app: &mut App, ui: &mut egui::Ui, id: &str, content: &OwnProfile) {
-    let palette = app.palette;
-    let locale = app.locale;
-    if content.is_empty() {
-        if content.loading {
-            skeleton::shelf(ui, &palette, None, false);
-        } else {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::User,
-                &gettext(locale, "Your profile is empty"),
-                &gettext(
-                    locale,
-                    "Start creating playlists, adding your social profiles, or uploading a track.",
-                ),
-            );
-        }
-        return;
-    }
-    if !content.albums.is_empty() {
-        let view_all = gettext(locale, "View all");
-        let opened = widgets::shelf_more(
-            ui,
-            &palette,
-            &format!("own-albums-{id}"),
-            &gettext(locale, "Albums"),
-            Some(view_all.as_ref()),
-            |ui| {
-                for album in &content.albums {
-                    release_card(app, ui, album);
-                }
-            },
-        );
-        if opened {
-            app.actions.push(Action::Open(Page::ArtistSection(
-                id.to_string(),
-                ArtistSection::Albums,
-            )));
-        }
-        ui.add_space(40.0);
-    }
-    if !content.tracks.is_empty() {
-        if heading_view_all(
-            app,
-            ui,
-            &gettext(locale, "Uploaded tracks"),
-            "own-tracks-all",
-        ) {
-            app.actions
-                .push(Action::Open(Page::ArtistTopTracks(id.to_string())));
-        }
-        ui.add_space(16.0);
-        track_table(
-            app,
-            ui,
-            &Page::Artist(id.to_string()),
-            "own-tracks",
-            &content.tracks,
-            5,
-        );
-        ui.add_space(40.0);
-    }
-    if !content.playlists.is_empty() {
-        let title = gettext(locale, "Playlists");
-        widgets::shelf(ui, &palette, &format!("own-playlists-{id}"), &title, |ui| {
-            for playlist in &content.playlists {
-                playlist_card(app, ui, playlist);
-            }
-        });
-        ui.add_space(40.0);
-    }
 }
 
 #[cfg(test)]

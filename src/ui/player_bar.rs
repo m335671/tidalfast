@@ -5,7 +5,7 @@ use egui::{
 };
 
 use crate::app::{App, NowPlaying};
-use crate::i18n::{gettext, pgettext};
+use crate::i18n::gettext;
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
@@ -226,7 +226,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(
                         1.0,
                         if palette.tidal_dark() {
-                            Color32::from_white_alpha(20)
+                            // TIDAL 2.49.0's `0 -1px 0 0 rgba(255,255,255,0.08)` over #000000.
+                            Color32::from_rgb(20, 20, 20)
                         } else {
                             palette.outline
                         }
@@ -1109,10 +1110,15 @@ fn now_playing_block(
                     .or_else(|| plugin_dom::anchor_look(keys::TITLE_LINK).and_then(|l| l.words()))
             })?
         });
+    let native_footer_bg = if palette.tidal_dark() {
+        Color32::from_rgb(30, 30, 30)
+    } else {
+        palette.panel
+    };
     let title_color = title_color(
         title_look_color,
         card.is_some(),
-        || plugin_dom::surface(keys::FOOTER, palette.panel),
+        || plugin_dom::surface(keys::FOOTER, native_footer_bg),
         palette.window,
         palette.text,
     );
@@ -1138,8 +1144,20 @@ fn now_playing_block(
         )
     };
     plugin_dom::player_part(PlayerPart::Title, title_response.rect);
-    // An uploaded song carries TIDAL's upload badge after its title.
+    // Explicit tracks carry TIDAL's inline E badge right after the title,
+    // followed by the upload badge when applicable.
     let mut after_title = title_response.rect.right_center() + vec2(6.0, 0.0);
+    if matches!(&song, Some(crate::api::models::PlayableItem::Track(track)) if track.explicit)
+        && !title_hidden
+    {
+        let badge = Rect::from_min_size(after_title - vec2(0.0, 8.0), vec2(16.0, 16.0));
+        if badge.right() <= text_rect.right() {
+            super::widgets::paint_explicit(&text_ui, &palette, badge);
+            after_title.x = badge.right() + 6.0;
+            reach = reach.max(badge.right());
+            line_end = line_end.max(badge.right());
+        }
+    }
     if matches!(&song, Some(crate::api::models::PlayableItem::Track(track)) if track.upload)
         && !title_hidden
     {
@@ -1374,7 +1392,7 @@ fn now_playing_block(
     } else {
         (
             Icon::Heart,
-            palette.secondary,
+            rest_ink(&palette),
             palette.text,
             gettext(app.locale, "Add to My Collection"),
         )
@@ -1415,33 +1433,74 @@ fn now_playing_block(
     // A theme's fill for the heart's sprite (Cotton Candy Twilight's
     // `._button_c372e89 svg { fill }`, dark on its light bar).
     let themed_heart = plugin_dom::on()
-        .then(|| plugin_dom::icon_fill(keys::FAVORITE_ICON, keys::FAVORITE_ICON_USE))
+        .then(|| {
+            plugin_dom::icon_fill(keys::FAVORITE_ICON, keys::FAVORITE_ICON_USE)
+                .or_else(|| {
+                    plugin_dom::anchor_look(keys::FAVORITE_ICON)
+                        .and_then(|l| l.icon.or(l.text))
+                        .filter(|c| c.a() > 0)
+                })
+                .or_else(|| {
+                    plugin_dom::anchor_look(keys::FAVORITE)
+                        .and_then(|l| l.icon.or(l.text))
+                        .filter(|c| c.a() > 0)
+                })
+        })
         .flatten();
+    if themed_heart.is_some() {
+        plugin_dom::claim_words_of(keys::FAVORITE_ICON);
+        plugin_dom::claim_words_of(keys::FAVORITE);
+    }
     let (color, hover) = themed_heart.map_or((color, hover), |c| (c, c));
-    if !plugin_dom::hidden(keys::FAVORITE)
-        && theme::player_icon_button(&mut heart_ui, icon, 14.0, color, hover, &tooltip).clicked()
-    {
-        app.actions.push(Action::ToggleSaved(now.uri.clone()));
+    if !plugin_dom::hidden(keys::FAVORITE) {
+        let heart_resp =
+            theme::player_icon_button(&mut heart_ui, icon, 14.0, color, hover, &tooltip);
+        plugin_dom::note_focus_widget(heart_resp.id, keys::FAVORITE, false);
+        if heart_resp.clicked() {
+            app.actions.push(Action::ToggleSaved(now.uri.clone()));
+        }
     }
     plugin_dom::player_part(PlayerPart::Favorite, heart_rect);
     if block {
         let block_rect = heart_rect.translate(vec2(28.0, 0.0));
-        let mut block_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(block_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        );
-        if theme::player_icon_button(
-            &mut block_ui,
-            Icon::Ban,
-            14.0,
-            palette.secondary,
-            palette.text,
-            &gettext(app.locale, "Don't play this"),
-        )
-        .clicked()
-        {
-            app.actions.push(Action::BlockTrack(now.uri.clone()));
+        let noted_block = plugin_dom::rect(block_rect);
+        plugin_dom::note(|f| {
+            if let Some(bar) = f.player.as_mut() {
+                bar.block_rect = noted_block;
+            }
+        });
+        if !plugin_dom::hidden(keys::BLOCK) {
+            let mut block_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(block_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            let themed_block = plugin_dom::on()
+                .then(|| {
+                    plugin_dom::bar_icon(keys::BLOCK)
+                        .or_else(|| plugin_dom::color(keys::BLOCK))
+                        .or_else(|| {
+                            plugin_dom::anchor_look(keys::BLOCK)
+                                .and_then(|l| l.icon.or(l.words()))
+                                .filter(|c| c.a() > 0)
+                        })
+                })
+                .flatten();
+            if themed_block.is_some() {
+                plugin_dom::claim_words_of(keys::BLOCK);
+            }
+            let block_resp = theme::player_icon_button(
+                &mut block_ui,
+                Icon::Ban,
+                14.0,
+                themed_block.unwrap_or(rest_ink(&palette)),
+                themed_block.unwrap_or(palette.text),
+                &gettext(app.locale, "Don't play this"),
+            );
+            plugin_dom::note_focus_widget(block_resp.id, keys::BLOCK, false);
+            if block_resp.clicked() {
+                app.actions.push(Action::BlockTrack(now.uri.clone()));
+            }
         }
     }
     // star-ratings: before the heart; up-next and the like: the end of
@@ -1508,8 +1567,9 @@ fn now_playing_block(
         // `._contextMenuButton_9741d3a { color }`).
         let themed_more = plugin_dom::on()
             .then(|| {
-                plugin_dom::color(keys::TRACK_MORE)
-                    .or_else(|| plugin_dom::anchor_look(keys::TRACK_MORE).and_then(|l| l.words()))
+                plugin_dom::color(keys::TRACK_MORE).or_else(|| {
+                    plugin_dom::anchor_look(keys::TRACK_MORE).and_then(|l| l.icon.or(l.words()))
+                })
             })
             .flatten();
         let more = theme::player_icon_button(
@@ -1520,6 +1580,7 @@ fn now_playing_block(
             themed_more.unwrap_or(palette.text),
             &gettext(app.locale, "More"),
         );
+        plugin_dom::note_focus_widget(more.id, keys::TRACK_MORE, false);
         plugin_dom::player_part(PlayerPart::TrackMore, more.rect);
         // A plugin's `click()` on it opens its menu, as in TIDAL
         // (right-click-context-menu clicks it on a right-click of the
@@ -1617,7 +1678,13 @@ fn source_line(app: &mut App, ui: &mut egui::Ui, from: &crate::model::PlayingFro
         ui.spacing_mut().item_spacing.x = 4.0;
         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
         let icon = Rect::from_center_size(icon_rect.center() + vec2(0.0, 1.0), Vec2::splat(12.0));
-        Icon::Link.image(color, 12.0).paint_at(ui, icon);
+        let source_icon = match page.as_ref() {
+            Some(Page::Mix(_) | Page::Radio(_)) => Icon::Radio,
+            Some(Page::Playlist(_)) => Icon::ListMusic,
+            Some(Page::Album(_)) => Icon::Disc,
+            _ => Icon::Link,
+        };
+        source_icon.image(color, 12.0).paint_at(ui, icon);
         let words = if page.is_some() {
             theme::link(ui, from.name.as_str(), theme::regular(12.0), color)
         } else {
@@ -1741,7 +1808,7 @@ fn transport(
             .then(|| {
                 plugin_dom::bar_icon(key)
                     .or_else(|| plugin_dom::color(key))
-                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
             })
             .flatten()
     };
@@ -1800,6 +1867,7 @@ fn transport(
         });
         button
     });
+    plugin_dom::note_focus_widget(shuffle_button.id, keys::SHUFFLE, false);
     if enabled && shuffle_button.clicked() {
         app.actions.push(Action::ToggleShuffle);
     }
@@ -1811,7 +1879,7 @@ fn transport(
             .then(|| {
                 plugin_dom::bar_icon(key)
                     .or_else(|| plugin_dom::color(key))
-                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.words()))
+                    .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
             })
             .flatten()
     };
@@ -1819,15 +1887,16 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Previous, previous_slot);
     let mut cell = centered(ui, previous_slot, 1);
     let previous_color = skip_glyph(keys::PREVIOUS);
-    let previous_clicked = theme::player_icon_button(
+    let previous_resp = theme::player_icon_button(
         &mut cell,
         Icon::PlayerPrevious,
         16.0,
         previous_color.unwrap_or(bright),
         previous_color.unwrap_or(market),
         &gettext(app.locale, "Previous"),
-    )
-    .clicked();
+    );
+    plugin_dom::note_focus_widget(previous_resp.id, keys::PREVIOUS, false);
+    let previous_clicked = previous_resp.clicked();
     // A plugin's `button.click()` on a transport button is a click.
     let previous_plugin = plugin_dom::take_click(keys::PREVIOUS);
     if enabled && (previous_clicked || previous_plugin) {
@@ -1865,7 +1934,7 @@ fn transport(
             }
             _ => (ink.unwrap_or(bright), ink.unwrap_or(market)),
         };
-        let play_clicked = theme::player_icon_button(
+        let play_resp = theme::player_icon_button(
             &mut cell,
             icon,
             22.0,
@@ -1876,8 +1945,9 @@ fn transport(
             } else {
                 gettext(app.locale, "Play")
             },
-        )
-        .clicked();
+        );
+        plugin_dom::note_focus_widget(play_resp.id, keys::PLAY, false);
+        let play_clicked = play_resp.clicked();
         let play_plugin = plugin_dom::take_click(keys::PLAY);
         if enabled && (play_clicked || play_plugin) {
             app.actions.push(Action::TogglePlay);
@@ -1898,15 +1968,16 @@ fn transport(
     plugin_dom::player_part(PlayerPart::Next, next_slot);
     let mut cell = centered(ui, next_slot, 3);
     let next_color = skip_glyph(keys::NEXT);
-    let next_clicked = theme::player_icon_button(
+    let next_resp = theme::player_icon_button(
         &mut cell,
         Icon::PlayerNext,
         16.0,
         next_color.unwrap_or(bright),
         next_color.unwrap_or(market),
         &gettext(app.locale, "Next"),
-    )
-    .clicked();
+    );
+    plugin_dom::note_focus_widget(next_resp.id, keys::NEXT, false);
+    let next_clicked = next_resp.clicked();
     let next_plugin = plugin_dom::take_click(keys::NEXT);
     if enabled && (next_clicked || next_plugin) {
         app.actions.push(Action::Next);
@@ -1968,6 +2039,7 @@ fn transport(
             &tooltip,
         )
     });
+    plugin_dom::note_focus_widget(repeat_button.id, keys::REPEAT, false);
     if enabled && repeat_button.clicked() {
         app.actions.push(Action::CycleRepeat);
     }
@@ -2001,16 +2073,19 @@ fn transport(
     };
     // TIDAL lights them while the pointer is on the bar, or drags it.
     let seek_id = egui::Id::new("seek-slider");
-    let held = ui.ctx().read_response(seek_id).is_some_and(|bar| {
+    let seek_response = ui.ctx().read_response(seek_id);
+    let bar_hovered = seek_response.as_ref().is_some_and(egui::Response::hovered);
+    let held = seek_response.as_ref().is_some_and(|bar| {
         bar.hovered() || bar.is_pointer_button_down_on() || bar.dragged() || bar.has_focus()
     });
-    let lit = crate::motion::progress(
+    let time_color = crate::motion::color(
         ui.ctx(),
         seek_id.with("times"),
         held && now.is_some(),
-        crate::motion::tidal::KNOB,
+        time_color,
+        palette.text,
+        crate::motion::tidal::ICON,
     );
-    let time_color = time_color.lerp_to_gamma(palette.text, lit);
     // A theme's colour for the times (Cotton Candy Twilight's
     // `._scrubberTime_ { color }`).
     let clock_color = |key: &str, wrap: &str| -> Color32 {
@@ -2197,13 +2272,10 @@ fn transport(
         }
         SliderEvent::None => {}
     }
-    if !plugin_bar && duration > 0 {
-        let hover_x = ui.ctx().input(|input| {
-            input.pointer.hover_pos().and_then(|pos| {
-                let over = slider_rect.contains(pos);
-                (over || app.seek_preview.is_some()).then_some(pos.x)
-            })
-        });
+    if !plugin_bar && duration > 0 && (bar_hovered || app.seek_preview.is_some()) {
+        let hover_x = ui
+            .ctx()
+            .input(|input| input.pointer.hover_pos().map(|pos| pos.x));
         if let Some(pointer_x) = hover_x {
             let clamped_x = pointer_x.clamp(slider_rect.left(), slider_rect.right());
             let hover_frac = if slider_w > 0.0 {
@@ -2226,7 +2298,11 @@ fn transport(
         .unwrap_or(palette.surface);
     let footer_bg = plugin_dom::fill(keys::FOOTER)
         .filter(|c| c.a() == 255)
-        .unwrap_or(palette.panel);
+        .unwrap_or(if palette.tidal_dark() {
+            Color32::from_rgb(30, 30, 30)
+        } else {
+            palette.panel
+        });
     let clock_bg_at = |keys_pair: [&str; 2], fallback_at: egui::Pos2| -> Color32 {
         let probe = plugin_dom::positioned_box_in(keys_pair[1], time_row, vec2(32.0, 14.0))
             .or_else(|| plugin_dom::positioned_box_in(keys_pair[0], time_row, vec2(32.0, 14.0)))
@@ -2427,24 +2503,10 @@ fn extras(
                 plugin_dom::player_part(PlayerPart::QualityLabel, label);
             }
         }
-        let quality_open_id = egui::Id::new("quality-popover-open");
         if show_pill && pill.clicked() {
-            let was_open = pill_ui
-                .data(|d| d.get_temp::<bool>(quality_open_id))
-                .unwrap_or(false);
-            pill_ui.data_mut(|d| {
-                d.insert_temp(quality_open_id, !was_open);
-                if !was_open {
-                    d.insert_temp(egui::Id::new("sound-output-open"), false);
-                }
-            });
-        }
-        if show_pill
-            && pill_ui
-                .data(|d| d.get_temp::<bool>(quality_open_id))
-                .unwrap_or(false)
-        {
-            quality_popover(app, pill_ui, &pill, &badge, quality_open_id);
+            pill_ui.data_mut(|d| d.insert_temp(egui::Id::new("sound-output-open"), false));
+            super::settings::open_on(pill_ui.ctx(), super::settings::SettingsTab::Playback);
+            app.actions.push(Action::Open(Page::Settings));
         }
         pill_ui.add_space(6.0);
         run.widths[PILL] = (pill_from - pill_ui.cursor().right()).max(0.0);
@@ -2522,6 +2584,7 @@ fn extras(
         app.actions.push(Action::ToggleCompactMode);
     }
     if let Some(compact) = &compact {
+        plugin_dom::note_focus_widget(compact.id, keys::MINI_PLAYER, false);
         plugin_dom::player_part(PlayerPart::MiniPlayer, compact.rect);
     }
     run.slot(ui, 5, keys::SLIDER, Position::After);
@@ -2634,6 +2697,7 @@ fn extras(
         })
     });
     if let Some(queue_button) = queue_button {
+        plugin_dom::note_focus_widget(queue_button.id, keys::QUEUE, false);
         // A theme's background for the button (Tidal TUI's `[data-test=
         // play-queue-button] { background: transparent }`) replaces the disc.
         if queue_open {
@@ -2646,12 +2710,14 @@ fn extras(
                 // box, the glyph drawn again over it.
                 let r = egui::Rect::from_center_size(queue_button.rect.center(), boxes.queue);
                 plugin_dom::paint_themed_box(ui, keys::QUEUE, r, egui::CornerRadius::same(16));
-                Icon::PlayerQueue
-                    .image(queue_color.unwrap_or(palette.text), 16.0)
-                    .paint_at(
-                        ui,
-                        egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)),
-                    );
+                plugin_dom::paint_themed_icon(
+                    ui,
+                    keys::QUEUE,
+                    Icon::PlayerQueue,
+                    r,
+                    16.0,
+                    queue_color.unwrap_or(palette.text),
+                );
             } else if disc_fill.is_none_or(|c| c.a() > 0) {
                 ui.painter().set(
                     disc,
@@ -2734,7 +2800,11 @@ fn extras(
 /// `._playButton_ button { color }`).
 pub(crate) fn play_ink() -> Option<Color32> {
     plugin_dom::on()
-        .then(|| plugin_dom::bar_icon(keys::PLAY).or_else(|| plugin_dom::color(keys::PLAY)))
+        .then(|| {
+            plugin_dom::bar_icon(keys::PLAY)
+                .or_else(|| plugin_dom::color(keys::PLAY))
+                .or_else(|| plugin_dom::anchor_look(keys::PLAY).and_then(|l| l.icon.or(l.words())))
+        })
         .flatten()
 }
 
@@ -2814,6 +2884,7 @@ pub(crate) fn utility_glyph(key: &str) -> Option<Color32> {
         .then(|| {
             plugin_dom::bar_icon(key)
                 .or_else(|| plugin_dom::color(key))
+                .or_else(|| plugin_dom::anchor_look(key).and_then(|l| l.icon.or(l.words())))
                 .or_else(|| plugin_dom::color(keys::MINI_PLAYER))
         })
         .flatten()
@@ -3101,278 +3172,6 @@ pub(super) fn paint_seek_hover_pill(
     }
     let at = pill_rect.center() - galley.size() / 2.0;
     painter.galley(at, galley, fg);
-}
-
-/// Inline popover anchored above the quality pill: shows the active stream
-/// specs, audio or video quality radio choices, and a link to Playback Settings.
-fn quality_popover(
-    app: &mut App,
-    ui: &egui::Ui,
-    pill: &egui::Response,
-    badge: &QualityBadge,
-    open_id: egui::Id,
-) {
-    let ctx = ui.ctx().clone();
-    let locale = app.locale;
-    let is_video = super::now_playing_video::playing(app);
-    let palette = bar_palette(app, &ctx);
-    let fill = if palette.unstyled_dark_menu() {
-        crate::theme::Palette::TIDAL_MENU
-    } else {
-        palette.overlay
-    };
-    let pop_palette = super::dialogs::overlay_palette(&palette, fill);
-    let primary_ink = pop_palette.text;
-    let secondary_ink = pop_palette.secondary;
-    let divider_ink = pop_palette.outline;
-    let width = 264.0_f32.min((ctx.content_rect().width() - 16.0).max(200.0));
-    let approx_rows = if is_video {
-        crate::tidal_engine::hls::VideoQuality::ALL.len()
-    } else {
-        4
-    };
-    let approx_height = 56.0 + approx_rows as f32 * 40.0 + 44.0;
-    let right = pill.rect.right().min(ctx.content_rect().right() - 8.0);
-    let left = (right - width).max(ctx.content_rect().left() + 8.0);
-    let top = (pill.rect.top() - 12.0 - approx_height).max(ctx.content_rect().top() + 8.0);
-
-    let mut close = false;
-    let area = egui::Area::new(egui::Id::new("quality-popover"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(left, top))
-        .constrain(true)
-        .show(&ctx, |ui| {
-            let frame = Frame::new()
-                .fill(fill)
-                .stroke(egui::Stroke::new(1.0, divider_ink))
-                .corner_radius(egui::CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(12, 12))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_black_alpha(77),
-                });
-            frame.show(ui, |ui| {
-                ui.set_width(width - 24.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let badge_ink = if is_video {
-                    primary_ink
-                } else {
-                    pop_palette.playing(badge.quality)
-                };
-                theme::text(ui, &badge.label, theme::bold(14.0), badge_ink);
-                theme::text(ui, &badge.detail, theme::regular(12.0), secondary_ink);
-                ui.add_space(4.0);
-                let (sep_rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().hline(
-                    sep_rect.x_range(),
-                    sep_rect.center().y,
-                    egui::Stroke::new(1.0, divider_ink),
-                );
-                ui.add_space(4.0);
-
-                if is_video {
-                    use crate::tidal_engine::hls::VideoQuality;
-                    for choice in VideoQuality::ALL {
-                        let (label, detail) = match choice {
-                            VideoQuality::Auto => (
-                                pgettext(locale, "video quality", "Auto"),
-                                gettext(locale, "The best that fits the window"),
-                            ),
-                            other => (other.label().into(), std::borrow::Cow::Borrowed("")),
-                        };
-                        let selected = app.settings.video_quality == choice;
-                        if quality_popover_choice(
-                            ui,
-                            &pop_palette,
-                            &label,
-                            &detail,
-                            selected,
-                            pop_palette.accent,
-                            primary_ink,
-                            secondary_ink,
-                        ) {
-                            if !selected {
-                                app.settings.video_quality = choice;
-                                app.actions.push(Action::SettingsChanged);
-                                app.actions.push(Action::RestartEngine);
-                            }
-                            close = true;
-                        }
-                    }
-                } else {
-                    let choices = [
-                        (
-                            "HI_RES_LOSSLESS",
-                            crate::tidal_engine::Quality::HiResLossless,
-                            pgettext(locale, "streaming quality", "Max"),
-                            gettext(locale, "Up to 24-bit, 192 kHz"),
-                        ),
-                        (
-                            "LOSSLESS",
-                            crate::tidal_engine::Quality::Lossless,
-                            pgettext(locale, "streaming quality", "Lossless"),
-                            gettext(locale, "16-bit, 44.1 kHz"),
-                        ),
-                        (
-                            "HIGH",
-                            crate::tidal_engine::Quality::High,
-                            pgettext(locale, "streaming quality", "High"),
-                            gettext(locale, "AAC 320 kbps"),
-                        ),
-                        (
-                            "LOW",
-                            crate::tidal_engine::Quality::Low,
-                            pgettext(locale, "streaming quality", "Low"),
-                            gettext(locale, "AAC 96 kbps"),
-                        ),
-                    ];
-                    for (name, tier, label, detail) in &choices {
-                        let selected = app.settings.tidal_quality == *name;
-                        if quality_popover_choice(
-                            ui,
-                            &pop_palette,
-                            label,
-                            detail,
-                            selected,
-                            pop_palette.playing(*tier),
-                            primary_ink,
-                            secondary_ink,
-                        ) {
-                            if !selected {
-                                app.settings.tidal_quality = (*name).to_string();
-                                app.actions.push(Action::SettingsChanged);
-                                app.actions.push(Action::RestartEngine);
-                            }
-                            close = true;
-                        }
-                    }
-                }
-
-                ui.add_space(4.0);
-                let (sep2, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().hline(
-                    sep2.x_range(),
-                    sep2.center().y,
-                    egui::Stroke::new(1.0, divider_ink),
-                );
-                ui.add_space(4.0);
-
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-                if row_resp.hovered() {
-                    ui.painter().rect_filled(
-                        row_rect,
-                        egui::CornerRadius::same(6),
-                        pop_palette.surface_hover,
-                    );
-                }
-                let galley = ui.painter().layout_no_wrap(
-                    gettext(locale, "Playback settings").into_owned(),
-                    theme::medium(13.0),
-                    primary_ink,
-                );
-                ui.painter().galley(
-                    pos2(
-                        row_rect.left() + 8.0,
-                        row_rect.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
-                    primary_ink,
-                );
-                Icon::ChevronRight.image(secondary_ink, 14.0).paint_at(
-                    ui,
-                    Rect::from_center_size(
-                        pos2(row_rect.right() - 12.0, row_rect.center().y),
-                        Vec2::splat(14.0),
-                    ),
-                );
-                if row_resp.clicked() {
-                    super::settings::open_on(&ctx, super::settings::SettingsTab::Playback);
-                    app.actions.push(Action::Open(Page::Settings));
-                    close = true;
-                }
-            });
-        });
-
-    let clicked_away = ctx.input(|input| input.pointer.any_pressed())
-        && ctx
-            .input(|input| input.pointer.interact_pos())
-            .is_some_and(|pos| !area.response.rect.contains(pos) && !pill.rect.contains(pos));
-    if close || clicked_away {
-        ctx.data_mut(|data| data.insert_temp(open_id, false));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn quality_popover_choice(
-    ui: &mut egui::Ui,
-    palette: &crate::theme::Palette,
-    label: &str,
-    detail: &str,
-    selected: bool,
-    selected_ink: Color32,
-    primary_ink: Color32,
-    secondary_ink: Color32,
-) -> bool {
-    let height = if detail.is_empty() { 32.0 } else { 42.0 };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), palette.surface_hover);
-    } else if selected {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), palette.surface);
-    }
-    let radio_center = pos2(rect.left() + 14.0, rect.center().y);
-    ui.painter().circle_stroke(
-        radio_center,
-        6.5,
-        egui::Stroke::new(
-            1.5,
-            if selected {
-                selected_ink
-            } else {
-                secondary_ink
-            },
-        ),
-    );
-    if selected {
-        ui.painter().circle_filled(radio_center, 3.2, selected_ink);
-    }
-    let text_x = rect.left() + 28.0;
-    let label_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        if selected {
-            theme::semibold(13.0)
-        } else {
-            theme::medium(13.0)
-        },
-        primary_ink,
-    );
-    if detail.is_empty() {
-        ui.painter().galley(
-            pos2(text_x, rect.center().y - label_galley.size().y * 0.5),
-            label_galley,
-            primary_ink,
-        );
-    } else {
-        ui.painter()
-            .galley(pos2(text_x, rect.top() + 5.0), label_galley, primary_ink);
-        let detail_galley =
-            ui.painter()
-                .layout_no_wrap(detail.to_string(), theme::regular(11.0), secondary_ink);
-        ui.painter().galley(
-            pos2(text_x, rect.top() + 22.0),
-            detail_galley,
-            secondary_ink,
-        );
-    }
-    response.clicked()
 }
 
 /// How long until a playing progress bar `pixels` wide should be drawn
@@ -5407,6 +5206,147 @@ mod narrow_tests {
             "disabled transport must not emit actions on click, got {:?}",
             app.actions
         );
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clicking_quality_pill_opens_playback_settings_directly() {
+        let root = crate::paths::unique_test_dir("player-bar-quality-pill-click");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+            },
+        );
+        app.backend.set_offline(true);
+        app.local_ready = true;
+        app.local.playback = crate::player::Playback::Playing;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:1".into(),
+            title: "Track".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        app.local.format = Some(crate::tidal_engine::StreamFormat {
+            codec: "flac".into(),
+            sample_rate: 44_100,
+            bit_depth: Some(16),
+            channels: 2,
+            quality: Some(crate::tidal_engine::Quality::Lossless),
+            ..Default::default()
+        });
+        app.now_playing_view = true;
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+
+        // Frame 1: lay out the bar and record the quality pill position.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        let pill_center = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new("quality-pill-label")))
+            .expect("quality pill label rect")
+            .center();
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("sound-output-open"), true);
+            d.insert_temp(egui::Id::new("settings-filter"), "lastfm".to_string());
+        });
+        app.actions.clear();
+
+        // Frame 2: click the quality pill.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pill_center),
+                    egui::Event::PointerButton {
+                        pos: pill_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: pill_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                super::show(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::Open(Page::Settings))),
+            "clicking quality pill should open Settings, got {:?}",
+            app.actions
+        );
+        assert_eq!(
+            ctx.data(
+                |d| d.get_temp::<crate::ui::settings::SettingsTab>(egui::Id::new("settings-tab"))
+            ),
+            Some(crate::ui::settings::SettingsTab::Playback),
+            "clicking quality pill should target the Playback settings tab"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<String>(egui::Id::new("settings-filter"))),
+            None,
+            "clicking quality pill should clear any stale Settings filter"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("sound-output-open"))),
+            Some(false),
+            "clicking quality pill should close any open sound output popover"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("quality-popover-open"))),
+            None,
+            "quality popover state must not be opened"
+        );
+        let popover_text = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "Playback settings",
+            _ => false,
+        });
+        assert!(
+            !popover_text,
+            "clicking quality pill must not draw the removed quality popover"
+        );
+
+        let actions = std::mem::take(&mut app.actions);
+        for action in actions {
+            app.apply(action, &ctx);
+        }
+        assert_eq!(*app.page(), Page::Settings);
+        assert!(
+            !app.now_playing_view,
+            "opening Settings from Now Playing should close the Now Playing overlay"
+        );
+
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

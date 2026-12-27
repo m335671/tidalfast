@@ -285,6 +285,12 @@ pub struct LocalState {
     /// How many times a plugin's own source ([`PlayerCommand::ReplaceAudio`]
     /// with `own`) played to its end.
     pub replace_ended: u64,
+    /// Incremented each time a track plays to its natural end, paired with
+    /// [`Self::ended_uri`]. Excluded from [`Self::only_ticked_since`] so
+    /// occluded or minimized windows always wake to deliver completion events.
+    pub track_ended_seq: u64,
+    /// URI of the track that most recently finished naturally (`track_ended_seq`).
+    pub ended_uri: Option<String>,
     /// The length of a plugin's own song while it plays ([`PlayerCommand::ReplaceAudio`]
     /// with `own`): the TIDAL song's length is not its.
     pub source_ms: Option<u32>,
@@ -296,6 +302,8 @@ impl LocalState {
     pub fn only_ticked_since(&self, was: &Self) -> bool {
         /// How far a position may be from where the clock puts it.
         const DRIFT_MS: u128 = 100;
+        /// How far the output delay may move without waking the lyrics clock.
+        const DELAY_DRIFT_MS: u32 = 50;
         let (Some(then), Some(now)) = (was.position_at, self.position_at) else {
             return false;
         };
@@ -303,6 +311,7 @@ impl LocalState {
         let expected = u128::from(was.position_ms) + elapsed;
         was.playback == Playback::Playing
             && expected.abs_diff(u128::from(self.position_ms)) <= DRIFT_MS
+            && was.output_delay_ms.abs_diff(self.output_delay_ms) <= DELAY_DRIFT_MS
             && *self
                 == Self {
                     position_ms: self.position_ms,
@@ -539,14 +548,22 @@ mod tests {
             ..was.clone()
         };
         assert!(next.only_ticked_since(&was));
-        let changes: [fn(&mut LocalState); 7] = [
+        let jitter = LocalState {
+            output_delay_ms: 50,
+            ..next.clone()
+        };
+        assert!(jitter.only_ticked_since(&was));
+        let changes: [fn(&mut LocalState); 10] = [
             |state| state.position_ms = 40_000,
             |state| state.position_ms = 10_000,
             |state| state.position_at = None,
+            |state| state.output_delay_ms = 280,
             |state| state.playback = Playback::Paused,
             |state| state.volume += 1,
             |state| state.track_sequence += 1,
             |state| state.preload_sequence += 1,
+            |state| state.track_ended_seq += 1,
+            |state| state.ended_uri = Some("tidal:track:done".into()),
         ];
         for (index, change) in changes.into_iter().enumerate() {
             let mut changed = next.clone();

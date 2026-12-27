@@ -1,7 +1,7 @@
 [package]
 name = "tidalfast"
 default-run = "tidalfast"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -72,6 +72,9 @@ fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
 # The audio device stream: it pauses, so a paused player costs no CPU (#636),
 # follows the default output and reopens after a failure.
 fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
+# Studio microphone capture (src/studio_record.rs). Already compiled under
+# fastframe-audio above, so this adds no crate to the tree.
+cpal = "0.18"
 # The wheel step, the Linux touchpad scale and glide, and the axis a scroll
 # gesture holds.
 fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.5.1" }
@@ -174,7 +177,7 @@ hmac = "0.12"
 # JavaScript engine with ES modules, top-level await, an interrupt handler
 # (runaway-plugin watchdog) and a memory limit. `loader` resolves the
 # `@luna/*`/React imports to our shim modules.
-rquickjs = { version = "0.14", features = ["loader"] }
+rquickjs = { version = "0.15", features = ["loader"] }
 # The `WebAssembly` global for Luna plugins (src/luna/wasm.rs): bundled
 # libraries such as undici's HTTP parser ship as WebAssembly, which QuickJS
 # does not run. wasmi is a pure-Rust interpreter: no JIT and no executable
@@ -315,7 +318,7 @@ panic = "abort"
 opt-level = 2
 
 [patch.crates-io]
-# CIoudGuy/egui, branch tidalfast: the owner's fork of crmne/egui apps-0.36.2
+# CIoudGuy/egui, branch tidalfast: the Tidalfast fork of crmne/egui apps-0.36.2
 # (df1eace6), the branch ZapFast, RekordFlash and TonePush share. That branch
 # is egui 0.36.2 (among its fixes: egui's busy-loop fix, emilk/egui#8398,
 # Sense::drag and DragValue fixes, and transparent child viewports on Windows
@@ -326,10 +329,10 @@ opt-level = 2
 # surrounding-text deletion forwarded (crmne/egui#4), eframe pacing Wayland
 # frames by the compositor's frame callbacks so a window the compositor stops
 # showing never blocks in a vsync swap (emilk/egui#8631, #266), each emoji
-# cluster laid out one emoji wide, egui's clipboard sharing its Wayland data device with winit's file
-# drops (#614), accesskit focus on a widget drawn a frame later
-# (emilk/egui#8621), a compatibility profile when a core GL context fails
-# (emilk/egui#8655), the zoom factor saved with the window size so a
+# cluster laid out one emoji wide, egui's clipboard sharing its Wayland data
+# device with winit's file drops (#614), accesskit focus on a widget drawn a
+# frame later (emilk/egui#8621), a compatibility profile when a core GL context
+# fails (emilk/egui#8655), the zoom factor saved with the window size so a
 # zoomed window keeps its size (emilk/egui#8656), no Windows undecorated
 # shadow on transparent windows unless asked, Windows frames paced with
 # DwmFlush instead of a vsync swap (emilk/egui#8900), and Wayland closed
@@ -341,16 +344,20 @@ opt-level = 2
 # and macOS. It also makes frames cheaper and text closer to TIDAL's: on
 # Windows eframe makes the GL context current only when another window's
 # surface is (emilk/egui#4173), egui_glow uploads a frame's meshes in one
-# buffer upload each, and FontColorTransferFunction::PerColor adjusts glyph
-# coverage per text colour in egui_glow's shader, as Chromium's Skia does.
-# Round 2 adds GlyphRasterization::HorizontalOnly (glyphs antialiased across
-# only, as DirectWrite's natural mode draws TIDAL's text), shadows blurred as
-# a Gaussian as CSS draws a box-shadow, rounded corners at the radius asked
-# for, each viewport's meshes filled again from frame to frame, the window's
-# state read for ViewportInfo only when it can have changed, textures found
-# without allocating, and the crmne/winit pin below. Every egui crate comes
-# from the same revision so they share one emath and epaint.
-# Move to crmne/egui again once it carries these changes.
+# buffer upload each, FontColorTransferFunction::PerColor adjusts glyph
+# coverage per text colour in egui_glow's shader as Chromium's Skia does,
+# GlyphRasterization::HorizontalOnly antialiases glyphs across only as
+# DirectWrite's natural mode draws TIDAL's text, shadows blur as a Gaussian
+# like CSS box-shadow, rounded corners keep the requested radius, viewport
+# meshes are reused across frames, ViewportInfo reads window state only when
+# it can change, and textures are looked up without allocating. It also
+# backports crmne/egui apps-0.38 fixes: cached skrifa hinting engine
+# (emilk/egui#8911), lock-free AccessKit-off fast path, same-frame scroll
+# target landing, unclipped TextEdit glyph overshoot (crmne/egui#11), binary
+# search for cluster boundaries (crmne/egui#8), Windows AltGr character input
+# (emilk/egui#8970), and pointer button release on cancelled touch
+# (emilk/egui#9187). Every egui crate comes from the same revision so they
+# share one emath and epaint.
 # This fork's copy of that revision, branch mods, beside this folder, adds
 # `eframe::App::replay_every`: the last frame painted again without a new
 # pass, for a mod's backdrop that moves behind a page that does not.
@@ -375,14 +382,14 @@ epaint_default_fonts = { path = "../egui-tidalfast/crates/epaint_default_fonts" 
 # finished launching before it, as when the app starts in the tray, file drag
 # and drop on Wayland through the one data device egui's clipboard also uses,
 # since Hyprland gives the clipboard and drags only to an app's first data
-# device (#614), the Wayland clipboard's MIME bytes read on that same device
-# (#7), on macOS the typed character replaced when the accent picker commits
-# (#5) without leaving the held letter in front, runtime Wayland outputs and
-# seats bound after a round trip, macOS drawRect redraws deferred until a
-# scale factor change is delivered, Windows minimum window size kept when the
-# system moves a window, Windows DWM non-client rendering kept on fullscreen
-# exit to prevent classic frame flashes, and macOS Quit/AppleEvent reply
-# handling under `macos-quit-as-close`. eframe from the fork above calls the
-# Occluded API and shares that device. Move both forks together with the other
-# apps.
-winit = { git = "https://github.com/crmne/winit", rev = "cfa4c46bcdfa807b3ef82365ba1523ba3d6fa396" }
+# device (#614), Wayland and X11 cursor position reporting during file drags
+# (#14), the Wayland clipboard's MIME bytes read on that same device (#7), on
+# macOS the typed character replaced when the accent picker commits (#5)
+# without leaving the held letter in front, runtime Wayland outputs and seats
+# bound after a round trip, macOS drawRect redraws deferred until a scale
+# factor change is delivered, Windows minimum window size kept when the system
+# moves a window, Windows DWM non-client rendering kept on fullscreen exit to
+# prevent classic frame flashes, and macOS Quit/AppleEvent reply handling under
+# `macos-quit-as-close`. eframe from the fork above calls the Occluded API and
+# shares that device. Move both forks together with the other apps.
+winit = { git = "https://github.com/crmne/winit", rev = "6da77fa582d4945fc5f0843e835cee8a963c1789" }

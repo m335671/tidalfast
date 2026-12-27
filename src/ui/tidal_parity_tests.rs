@@ -256,7 +256,7 @@ fn sample_track(id: &str, name: &str) -> Track {
 fn avatar_menu_logout_opens_confirmation_before_signout() {
     let mut h = Harness::new("parity-avatar-logout");
     h.full_frame(vec![]);
-    let avatar_pos = h.button_center("Demo").expect("avatar button");
+    let avatar_pos = h.button_center("Account").expect("account menu button");
     h.click_full(avatar_pos);
     let logout_pos = h
         .button_center("Log out")
@@ -281,6 +281,7 @@ fn avatar_menu_logout_opens_confirmation_before_signout() {
 #[test]
 fn settings_account_sign_out_opens_confirmation_before_signout() {
     let mut h = Harness::new("parity-settings-signout");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
     h.app.open(Page::Settings);
     h.full_frame(vec![]);
     let account_tab = h.button_center("Account").expect("Account tab in Settings");
@@ -1086,6 +1087,7 @@ fn escape_does_not_close_confirm_sign_out_while_popup_is_open() {
 #[test]
 fn rapid_double_click_on_sign_out_does_not_dismiss_confirm_sign_out() {
     let mut h = Harness::new("parity-double-click-signout");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
     h.app.open(Page::Settings);
     h.full_frame(vec![]);
     let account_tab = h.button_center("Account").expect("Account tab");
@@ -2472,11 +2474,19 @@ fn m4_gate_repair_no_full_rect_occlusion_and_native_claim_fixes() {
         let built = dom_anchors::build(&plugin_dom::test_frame_reset(None));
         plugin_dom::test_underlay_flush(ui.ctx(), std::sync::Arc::new(built));
     });
+    fn has_painted_fill(shape: &egui::Shape, target: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().any(|s| has_painted_fill(s, target)),
+            egui::Shape::Rect(r) => r.fill == target,
+            egui::Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == target),
+            _ => false,
+        }
+    }
     assert!(
         s_out
             .shapes
             .iter()
-            .any(|cs| has_rect_fill(&cs.shape, egui::Color32::from_rgb(200, 60, 120))),
+            .any(|cs| has_painted_fill(&cs.shape, egui::Color32::from_rgb(200, 60, 120))),
         "right-only SIDEBAR_NAV border must paint natively"
     );
     assert_eq!(

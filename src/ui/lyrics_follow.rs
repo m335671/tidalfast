@@ -192,14 +192,14 @@ pub fn fine(
     (rows(&fine) == rows(galley)).then_some(fine)
 }
 
-/// Draws `galley` at `rect` scaled by `style` around the middle of the
-/// start edge (left, or right for right-to-left text), faded by
-/// `style.opacity`. Where the words are not blurred, they are drawn from
+/// Draws `galley`, whose letters may be without a colour, in `color` at `rect`,
+/// scaled by `style` around the middle of the start edge (left, or right for
+/// right-to-left text) and faded by `style.opacity`. Where the words are not blurred, they are drawn from
 /// `fine` when there is one.
 pub fn paint_line(
     ui: &egui::Ui,
     rect: Rect,
-    galley: std::sync::Arc<egui::Galley>,
+    (galley, color): (std::sync::Arc<egui::Galley>, Color32),
     style: LineStyle,
     rtl: bool,
     softness: Softness,
@@ -211,12 +211,8 @@ pub fn paint_line(
     );
     let opacity = style.opacity.clamp(0.0, 1.0);
     let scale = style.scale;
-    let shape = TextShape::new(
-        crate::bidi::galley_pos(rect, &galley),
-        galley,
-        Color32::WHITE,
-    )
-    .with_opacity_factor(opacity);
+    let shape = TextShape::new(crate::bidi::galley_pos(rect, &galley), galley, color)
+        .with_opacity_factor(opacity);
     let mut place = shape.clone();
     place.pos = origin + (shape.pos - origin) * scale;
     let painter = ui.painter();
@@ -238,7 +234,7 @@ pub fn paint_line(
         // From a whole pixel, so that two rows of the letters make one.
         let ppp = ui.ctx().pixels_per_point();
         let at = (place.pos.to_vec2() * ppp).round() / ppp;
-        let mut fine = TextShape::new(at.to_pos2(), fine, Color32::WHITE);
+        let mut fine = TextShape::new(at.to_pos2(), fine, color);
         let zoom = scale / FINE;
         if let Some(sharp) = super::soft_text::sharp(&fine, zoom, over) {
             painter.add(sharp);

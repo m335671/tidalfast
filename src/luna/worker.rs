@@ -723,7 +723,15 @@ fn step_back_worker() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn step_back_worker() {
+    // SAFETY: plain pthread QoS call on the calling thread; nothing is borrowed.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn step_back_worker() {}
 
 fn worker_main(
@@ -804,7 +812,7 @@ fn run(
     gc.attach(&ctx);
     let res = match install(&ctx, spawn, state) {
         Ok(entries) => {
-            let r = drive(spawn, state, rx, &rt, &ctx, &entries, &pacer);
+            let r = drive(spawn, state, rx, &ctx, &entries, &pacer);
             drop(entries);
             r
         }
@@ -1047,24 +1055,27 @@ fn install(ctx: &Context, spawn: &Spawn, state: &Rc<WorkerState>) -> Result<Entr
     })
 }
 
-fn pump(rt: &Runtime, state: &WorkerState) -> bool {
+fn pump(ctx: &Context, state: &WorkerState) -> bool {
     loop {
         if state.stopping() {
             return false;
         }
-        match rt.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return true,
-            Err(ex) => {
+        match ctx.with(|ctx| {
+            ctx.drain_jobs().map_err(|err| {
+                err.into_value(&ctx)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|o| o.get::<_, String>("message").ok())
+                    })
+                    .unwrap_or_else(|| "Unhandled error in worker".into())
+            })
+        }) {
+            Ok(()) => return !state.stopping(),
+            Err(msg) => {
                 if state.stopping() {
                     return false;
                 }
-                let msg = ex.0.with(|ctx| {
-                    let v = ctx.catch();
-                    v.as_object()
-                        .and_then(|o| o.get::<_, String>("message").ok())
-                        .unwrap_or_else(|| "Unhandled error in worker".into())
-                });
                 state.error(msg);
             }
         }
@@ -1133,7 +1144,6 @@ fn drive(
     spawn: &Spawn,
     state: &Rc<WorkerState>,
     rx: &Receiver<ToWorker>,
-    rt: &Runtime,
     ctx: &Context,
     entries: &Entries,
     pacer: &CpuPacer,
@@ -1164,7 +1174,7 @@ fn drive(
     }
 
     loop {
-        if !pump(rt, state) {
+        if !pump(ctx, state) {
             break;
         }
         let next = match call_tick(entries, ctx, false) {
@@ -1177,7 +1187,7 @@ fn drive(
                 -1.0
             }
         };
-        if !pump(rt, state) {
+        if !pump(ctx, state) {
             break;
         }
         let next = if next >= 0.0 {
@@ -1223,7 +1233,7 @@ fn drive(
                 }
                 state.error(e);
             }
-            if !pump(rt, state) {
+            if !pump(ctx, state) {
                 break;
             }
         }
@@ -1303,5 +1313,38 @@ mod tests {
             CpuPacer::REST_HIDDEN,
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn step_back_worker_lowers_thread_priority() {
+        std::thread::spawn(|| {
+            step_back_worker();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: querying the calling thread's own priority.
+                unsafe {
+                    assert_eq!(
+                        GetThreadPriority(GetCurrentThread()),
+                        THREAD_PRIORITY_BELOW_NORMAL
+                    );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                let mut relative = 0;
+                // SAFETY: querying the calling thread's own QoS class.
+                let rc = unsafe {
+                    libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+                };
+                assert_eq!(rc, 0);
+                assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_UTILITY));
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

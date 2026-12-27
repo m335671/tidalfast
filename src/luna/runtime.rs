@@ -4886,8 +4886,8 @@ impl Engine {
         let mut interrupted = false;
         let mut jobs: u32 = 0;
         loop {
-            match self.rt.execute_pending_job() {
-                Ok(true) => {
+            match step_pending_job(&self.ctx) {
+                JobStep::Ran => {
                     ran = true;
                     jobs = jobs.saturating_add(1);
                     // QuickJS can turn a watchdog interrupt inside a promise
@@ -4913,21 +4913,9 @@ impl Engine {
                     }
                     continue;
                 }
-                Ok(false) => break,
-                Err(ex) => {
+                JobStep::Done => break,
+                JobStep::Failed(failure) => {
                     ran = true;
-                    let failure = ex.0.with(|ctx| {
-                        let v = ctx.catch();
-                        let caught = match rquickjs::Exception::from_object(
-                            v.as_object()
-                                .cloned()
-                                .unwrap_or_else(|| rquickjs::Object::new(ctx.clone()).unwrap()),
-                        ) {
-                            Some(e) if v.is_error() => CaughtError::Exception(e),
-                            _ => CaughtError::Value(v),
-                        };
-                        describe(&ctx, caught)
-                    });
                     let stop = failure.interrupted;
                     interrupted |= stop;
                     self.on_failure(failure);
@@ -7742,6 +7730,78 @@ fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
 }
 
+enum JobStep {
+    Done,
+    Ran,
+    Failed(JsFailure),
+}
+
+/// Executes a single queued QuickJS microtask/promise job on `context`'s runtime.
+///
+/// `rquickjs` 0.15 replaced `Runtime::execute_pending_job` with `Ctx::drain_jobs`,
+/// but `Engine::pump` steps one job at a time so the watchdog can reset host spend,
+/// catch interrupts turned into rejected promises (`caller::take_blame()`), and
+/// break `interrupt_counter` phase locks between jobs.
+fn step_pending_job(context: &Context) -> JobStep {
+    context.with(|ctx| {
+        let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        let mut err_ctx = std::ptr::null_mut();
+        let rc = unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &mut err_ctx) };
+        match rc {
+            0 => JobStep::Done,
+            1 => JobStep::Ran,
+            _ => {
+                if err_ctx.is_null() {
+                    return JobStep::Ran;
+                }
+                // `Engine` owns a single QuickJS `Context` per `Runtime`, so
+                // any failed job's exception belongs to `ctx`.
+                let v = ctx.catch();
+                let caught = match v
+                    .as_object()
+                    .cloned()
+                    .and_then(rquickjs::Exception::from_object)
+                {
+                    Some(e) if v.is_error() => CaughtError::Exception(e),
+                    _ => CaughtError::Value(v),
+                };
+                JobStep::Failed(describe(&ctx, caught))
+            }
+        }
+    })
+}
+
+/// Verifies downloaded `.mjs` bytes against `pkg["hash"]` when the manifest
+/// provides a 64-character hex SHA-256 digest (optionally prefixed with
+/// `"sha256:"`). Shorter content hashes (such as esbuild's 11-character hash
+/// emitted by standard TidaLuna stores) are left unverified here.
+fn verify_package_hash(pkg: &Value, bytes: &[u8], url: &str) -> Result<(), String> {
+    let Some(raw_hash) = pkg["hash"].as_str().map(str::trim) else {
+        return Ok(());
+    };
+    let expected = raw_hash
+        .strip_prefix("sha256:")
+        .or_else(|| raw_hash.strip_prefix("SHA256:"))
+        .unwrap_or(raw_hash);
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut actual = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut actual, "{byte:02x}");
+    }
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "{url}.mjs: SHA-256 hash mismatch (expected {}, got {actual})",
+            expected.to_ascii_lowercase()
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_package(c: &reqwest::blocking::Client, url: &str) -> Result<(Value, String), String> {
     let pkg = get_json(c, &format!("{url}.json"))?;
     let r = c
@@ -7751,7 +7811,9 @@ fn fetch_package(c: &reqwest::blocking::Client, url: &str) -> Result<(Value, Str
     if !r.status().is_success() {
         return Err(format!("{url}.mjs: HTTP {}", r.status()));
     }
-    let code = text_capped(r, MAX_CODE, "plugin code")?;
+    let bytes = read_capped(r, MAX_CODE, "plugin code")?;
+    verify_package_hash(&pkg, &bytes, url)?;
+    let code = String::from_utf8_lossy(&bytes).into_owned();
     let mut pkg = pkg;
     // A plugin served from this computer (the template's dev server) has its
     // source map read too.
@@ -8376,6 +8438,126 @@ const ENTRY_POINTS: &[&str] = &[
 /// shims hold them.
 const LOCKDOWN: &str = r#"for (const k of ["__op", "__op_async", "__caller", "__eval", "__utf8_enc", "__utf8_dec", "__b64_enc", "__b64_dec", "__fetch_take", "__fetch_drop", "__fs_bytes", "__gc_maybe", "__blob_put", "__blob_del", "__canvas", "__wasm", "__video", "__depth", "__webcodecs", "__worker", "__luna_module", "__lunaInternal", "__luna_host", "__luna_tick", "__luna_resolve", "__luna_dispatch", "__luna_dom", "__luna_net", "__luna_ws", "__luna_ipc", "__luna_child", "__luna_fork", "__luna_worker"]) delete globalThis[k];"#;
 
+fn is_bg_msg(m: &Msg) -> bool {
+    matches!(
+        m,
+        Msg::Net(_)
+            | Msg::Ws(_)
+            | Msg::Child(_)
+            | Msg::Fork(_)
+            | Msg::Worker(_)
+            | Msg::Fetched(_)
+            | Msg::Sync(_)
+    )
+}
+
+/// Queues `m` into `fg`, `bg`, or `dom_sync`, coalescing redundant high-rate
+/// inputs (playback ticks, pointer moves, rapid plugin/theme toggle or setting
+/// spam) without reordering across lifecycle barriers or reply-bearing events.
+fn route_msg(m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &mut bool) {
+    if matches!(m, Msg::DomSync) {
+        *dom_sync = true;
+        return;
+    }
+    if is_bg_msg(&m) {
+        bg.push_back(m);
+        return;
+    }
+    match m {
+        Msg::Event(LunaEvent::Position(_))
+            if matches!(fg.back(), Some(Msg::Event(LunaEvent::Position(_)))) =>
+        {
+            *fg.back_mut().expect("checked non-empty") = m;
+        }
+        Msg::DomEvent(ref ev, _, None) if ev.kind == "mousemove" || ev.kind == "pointermove" => {
+            // Coalesce back-to-back fire-and-forget move pairs (`pointermove`
+            // + `mousemove`) by removing the superseded move and pushing the
+            // new one at the back so event numbers and coordinates stay monotonic.
+            let mut superseded = None;
+            for (idx, slot) in fg.iter().enumerate().rev() {
+                match slot {
+                    Msg::DomEvent(prev, _, None) if prev.kind == ev.kind => {
+                        superseded = Some(idx);
+                        break;
+                    }
+                    Msg::DomEvent(prev, _, None)
+                        if prev.kind == "mousemove" || prev.kind == "pointermove" => {}
+                    _ => break,
+                }
+            }
+            if let Some(idx) = superseded {
+                fg.remove(idx);
+            }
+            fg.push_back(m);
+        }
+        Msg::SetEnabled(ref name, _) => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SetEnabled(prev, _) if prev == name => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::Install(_)
+                    | Msg::Update(_)
+                    | Msg::Uninstall(_)
+                    | Msg::ResetPlugin(_)
+                    | Msg::Reload(_)
+                    | Msg::InstallDev(_)
+                    | Msg::Import { .. }
+                    | Msg::ImportSettings(_)
+                    | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        Msg::SetThemeEnabled(ref url, _) => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SetThemeEnabled(prev, _) if prev == url => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::InstallTheme(_)
+                    | Msg::ReloadTheme(_)
+                    | Msg::UninstallTheme(_)
+                    | Msg::DisableThemes
+                    | Msg::ImportSettings(_)
+                    | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        Msg::SettingsInput {
+            ref plugin, ref id, ..
+        } => {
+            for slot in fg.iter_mut().rev() {
+                match slot {
+                    Msg::SettingsInput {
+                        plugin: pp, id: pi, ..
+                    } if pp == plugin && pi == id => {
+                        *slot = m;
+                        return;
+                    }
+                    Msg::SetEnabled(p, _)
+                    | Msg::ResetPlugin(p)
+                    | Msg::Reload(p)
+                    | Msg::Uninstall(p)
+                        if p == plugin =>
+                    {
+                        break;
+                    }
+                    Msg::ImportSettings(_) | Msg::ResetAll => break,
+                    _ => {}
+                }
+            }
+            fg.push_back(m);
+        }
+        other => fg.push_back(other),
+    }
+}
+
 fn run(
     cfg: LunaConfig,
     host: Arc<dyn LunaHost>,
@@ -8497,31 +8679,6 @@ fn run(
     let mut bg: VecDeque<Msg> = VecDeque::new();
     let mut dom_sync_pending = false;
     let waiters = engine.inner.borrow().interactive_waiters.clone();
-    let is_bg = |m: &Msg| {
-        matches!(
-            m,
-            Msg::Net(_)
-                | Msg::Ws(_)
-                | Msg::Child(_)
-                | Msg::Fork(_)
-                | Msg::Worker(_)
-                | Msg::Fetched(_)
-                | Msg::Sync(_)
-        )
-    };
-    let route = |m: Msg, fg: &mut VecDeque<Msg>, bg: &mut VecDeque<Msg>, dom_sync: &mut bool| {
-        if matches!(m, Msg::DomSync) {
-            *dom_sync = true;
-        } else if is_bg(&m) {
-            bg.push_back(m);
-        } else if matches!(m, Msg::Event(LunaEvent::Position(_)))
-            && matches!(fg.back(), Some(Msg::Event(LunaEvent::Position(_))))
-        {
-            *fg.back_mut().expect("checked non-empty") = m;
-        } else {
-            fg.push_back(m);
-        }
-    };
     let has_pending_tree = |engine: &Engine| {
         engine
             .inner
@@ -8534,15 +8691,16 @@ fn run(
     loop {
         while let Ok(m) = rx.try_recv() {
             stats.count(&m);
-            route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+            route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
         }
         if dom_sync_pending && !has_pending_tree(&engine) {
             dom_sync_pending = false;
         }
         let ui_waiting = waiters.load(Ordering::Acquire) > 0;
-        if fg.is_empty() && bg.is_empty() && !dom_sync_pending {
-            let wait = engine
-                .tick()
+        let tick_due = if fg.is_empty() && bg.is_empty() && !dom_sync_pending {
+            let next_tick = engine.tick();
+            let due = next_tick.map(|d| Instant::now() + d);
+            let wait = next_tick
                 .unwrap_or(Duration::from_secs(60))
                 .min(next_update.saturating_duration_since(Instant::now()))
                 .min(if engine.has_dev() || engine.has_live() {
@@ -8559,41 +8717,46 @@ fn run(
             woke = Instant::now();
             stats.wake(got.as_ref().ok());
             match got {
-                Ok(m) => route(m, &mut fg, &mut bg, &mut dom_sync_pending),
+                Ok(m) => route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            due
         } else if fg.is_empty() && ui_waiting {
             // UI is waiting on an interactive verdict while background work is
             // queued: pump JS timers/microtasks so async interceptors resolve,
             // then sleep briefly on `rx` instead of spinning a core.
-            let wait = engine
-                .tick()
+            let next_tick = engine.tick();
+            let due = next_tick.map(|d| Instant::now() + d);
+            let wait = next_tick
                 .unwrap_or(Duration::from_millis(2))
                 .min(Duration::from_millis(2));
             let got = rx.recv_timeout(wait);
             match got {
                 Ok(m) => {
                     stats.count(&m);
-                    route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+                    route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            due
         } else {
             // Due timers run between budgeted message batches even under
             // sustained input; `tick()` itself yields promptly when
             // `interactive_waiters > 0`.
-            let _ = engine.tick();
-        }
+            engine.tick().map(|d| Instant::now() + d)
+        };
         let mut stop = false;
         // Foreground UI input and action verdicts always preempt background
-        // I/O, position ticks, and coalesced DOM syncs.
+        // I/O, position ticks, and coalesced DOM syncs, while yielding back to
+        // `tick()` once a scheduled timer (`requestAnimationFrame`) becomes due.
         let draining = Instant::now();
+        let mut handled = 0usize;
         loop {
             while let Ok(m) = rx.try_recv() {
                 stats.count(&m);
-                route(m, &mut fg, &mut bg, &mut dom_sync_pending);
+                route_msg(m, &mut fg, &mut bg, &mut dom_sync_pending);
             }
             let waiting = waiters.load(Ordering::Acquire) > 0;
             let next_msg = if let Some(m) = fg.pop_front() {
@@ -8610,12 +8773,16 @@ fn run(
                 stop = true;
                 break;
             }
-            let budget = if waiters.load(Ordering::Acquire) > 0 {
+            handled += 1;
+            let waiting = waiters.load(Ordering::Acquire) > 0;
+            let budget = if waiting {
                 INTERACTIVE_BUDGET
             } else {
                 DRAIN_BUDGET
             };
-            if draining.elapsed() >= budget {
+            if draining.elapsed() >= budget
+                || (!waiting && handled >= 1 && tick_due.is_some_and(|due| Instant::now() >= due))
+            {
                 break;
             }
         }
@@ -9122,5 +9289,281 @@ mod setup_tests {
             missing_enabled_plugin_dep("boom on load", "Dependant", &records, &HashMap::new()),
             None
         );
+    }
+
+    #[test]
+    fn route_msg_coalesces_pointer_moves_and_toggle_spam() {
+        let mut fg = VecDeque::new();
+        let mut bg = VecDeque::new();
+        let mut dom_sync = false;
+
+        let mv = |kind: &str, x: i32, num: u64| {
+            Msg::DomEvent(
+                DomEvent {
+                    target: crate::luna::dom::DomTarget::Host(String::new()),
+                    kind: kind.into(),
+                    data: json!({ "clientX": x }),
+                },
+                num,
+                None,
+            )
+        };
+        route_msg(mv("pointermove", 1, 1), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 1, 2), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("pointermove", 2, 3), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 2, 4), &mut fg, &mut bg, &mut dom_sync);
+        // Hover events must never coalesce so enter/leave pairs stay intact.
+        route_msg(mv("hover", 10, 5), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("hover", 20, 6), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 4);
+        assert!(matches!(&fg[0], Msg::DomEvent(e, 3, None) if e.kind == "pointermove"));
+        assert!(matches!(&fg[1], Msg::DomEvent(e, 4, None) if e.kind == "mousemove"));
+        assert!(matches!(&fg[2], Msg::DomEvent(e, 5, None) if e.kind == "hover"));
+        assert!(matches!(&fg[3], Msg::DomEvent(e, 6, None) if e.kind == "hover"));
+
+        fg.clear();
+        route_msg(
+            Msg::SetEnabled("bloom".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetEnabled("bloom".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetEnabled("bloom".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetThemeEnabled("https://t".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SetThemeEnabled("https://t".into(), false),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SettingsInput {
+                plugin: "bloom".into(),
+                id: "intensity".into(),
+                value: SettingValue::Number(40.0),
+            },
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        route_msg(
+            Msg::SettingsInput {
+                plugin: "bloom".into(),
+                id: "intensity".into(),
+                value: SettingValue::Number(85.0),
+            },
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 3);
+        assert!(matches!(&fg[0], Msg::SetEnabled(n, false) if n == "bloom"));
+        assert!(matches!(&fg[1], Msg::SetThemeEnabled(u, false) if u == "https://t"));
+        assert!(matches!(
+            &fg[2],
+            Msg::SettingsInput { plugin, id, value: SettingValue::Number(v) }
+                if plugin == "bloom" && id == "intensity" && (*v - 85.0).abs() < f64::EPSILON
+        ));
+
+        // Lifecycle barriers stop coalescing across uninstall/reload.
+        route_msg(Msg::Reload("bloom".into()), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(
+            Msg::SetEnabled("bloom".into(), true),
+            &mut fg,
+            &mut bg,
+            &mut dom_sync,
+        );
+        assert_eq!(fg.len(), 5);
+    }
+
+    #[test]
+    fn route_msg_move_coalescing_preserves_monotonic_event_numbers_and_coords() {
+        let mut fg = VecDeque::new();
+        let mut bg = VecDeque::new();
+        let mut dom_sync = false;
+
+        let mv = |kind: &str, x: i32, num: u64| {
+            Msg::DomEvent(
+                DomEvent {
+                    target: crate::luna::dom::DomTarget::Host(String::new()),
+                    kind: kind.into(),
+                    data: json!({ "clientX": x }),
+                },
+                num,
+                None,
+            )
+        };
+
+        route_msg(mv("pointermove", 10, 1), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("mousemove", 10, 2), &mut fg, &mut bg, &mut dom_sync);
+        // Coalescing pointermove #3 must remove slot 0 and push #3 at the back
+        // so mousemove #2 (x=10) still drains before pointermove #3 (x=20).
+        route_msg(mv("pointermove", 20, 3), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 2);
+        assert!(
+            matches!(&fg[0], Msg::DomEvent(e, 2, None) if e.kind == "mousemove" && e.data["clientX"] == 10)
+        );
+        assert!(
+            matches!(&fg[1], Msg::DomEvent(e, 3, None) if e.kind == "pointermove" && e.data["clientX"] == 20)
+        );
+
+        // Next mousemove #4 (x=20) removes mousemove #2 and pushes at the back: [#3, #4].
+        route_msg(mv("mousemove", 20, 4), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 2);
+        assert!(
+            matches!(&fg[0], Msg::DomEvent(e, 3, None) if e.kind == "pointermove" && e.data["clientX"] == 20)
+        );
+        assert!(
+            matches!(&fg[1], Msg::DomEvent(e, 4, None) if e.kind == "mousemove" && e.data["clientX"] == 20)
+        );
+
+        // A non-move event acts as a barrier and stops coalescing across it.
+        route_msg(mv("click", 20, 5), &mut fg, &mut bg, &mut dom_sync);
+        route_msg(mv("pointermove", 30, 6), &mut fg, &mut bg, &mut dom_sync);
+        assert_eq!(fg.len(), 4);
+        assert!(matches!(&fg[2], Msg::DomEvent(e, 5, None) if e.kind == "click"));
+        assert!(
+            matches!(&fg[3], Msg::DomEvent(e, 6, None) if e.kind == "pointermove" && e.data["clientX"] == 30)
+        );
+    }
+
+    #[test]
+    fn fetch_package_verifies_sha256_hash_when_present() {
+        use sha2::Digest;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+
+        let code = b"export const plugin = 1;\n";
+        let hex: String = sha2::Sha256::digest(code)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let wrong_hex = "0".repeat(64);
+
+        // Unit checks on verify_package_hash: lowercase, uppercase, sha256: prefix, mismatch, and non-SHA256 esbuild hash.
+        assert!(verify_package_hash(&json!({ "hash": hex }), code, "https://x/p").is_ok());
+        assert!(
+            verify_package_hash(
+                &json!({ "hash": hex.to_ascii_uppercase() }),
+                code,
+                "https://x/p"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_package_hash(
+                &json!({ "hash": format!("sha256:{hex}") }),
+                code,
+                "https://x/p"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_package_hash(&json!({ "hash": "P9fOMuNilQo" }), code, "https://x/p").is_ok()
+        );
+        assert!(verify_package_hash(&json!({}), code, "https://x/p").is_ok());
+        let mismatch =
+            verify_package_hash(&json!({ "hash": wrong_hex }), code, "https://x/p").unwrap_err();
+        assert!(mismatch.contains("SHA-256 hash mismatch"), "{mismatch}");
+
+        // End-to-end fetch_package against a local HTTP server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let good_json = json!({ "name": "good", "hash": hex }).to_string();
+        let bad_json = json!({ "name": "tampered", "hash": wrong_hex }).to_string();
+        let esbuild_json = json!({ "name": "esbuild", "hash": "P9fOMuNilQo" }).to_string();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, &[u8]) = match path {
+                    "/good.json" => ("200 OK", good_json.as_bytes()),
+                    "/tampered.json" => ("200 OK", bad_json.as_bytes()),
+                    "/esbuild.json" => ("200 OK", esbuild_json.as_bytes()),
+                    "/good.mjs" | "/tampered.mjs" | "/esbuild.mjs" => ("200 OK", code),
+                    _ => ("404 Not Found", b"not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let (pkg, fetched_code) = fetch_package(&client, &format!("{base}/good")).unwrap();
+        assert_eq!(pkg["name"], "good");
+        assert_eq!(fetched_code.as_bytes(), code);
+
+        let (pkg_esbuild, _) = fetch_package(&client, &format!("{base}/esbuild")).unwrap();
+        assert_eq!(pkg_esbuild["name"], "esbuild");
+
+        let err = fetch_package(&client, &format!("{base}/tampered")).unwrap_err();
+        assert!(err.contains("SHA-256 hash mismatch"), "{err}");
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn step_pending_job_executes_and_reports_errors() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "globalThis.ran = 0;\
+                 queueMicrotask(() => { globalThis.ran += 1; });\
+                 queueMicrotask(() => { throw new Error('boom'); });\
+                 queueMicrotask(() => { globalThis.ran += 10; });",
+            )
+            .unwrap();
+        });
+        assert!(matches!(step_pending_job(&ctx), JobStep::Ran));
+        assert!(matches!(
+            step_pending_job(&ctx),
+            JobStep::Failed(ref f) if f.message.contains("boom")
+        ));
+        assert!(matches!(step_pending_job(&ctx), JobStep::Ran));
+        assert!(matches!(step_pending_job(&ctx), JobStep::Done));
+        let ran: i32 = ctx.with(|ctx| ctx.globals().get("ran").unwrap());
+        assert_eq!(ran, 11);
     }
 }

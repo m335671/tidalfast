@@ -161,17 +161,74 @@ pub fn shape(
     }))
 }
 
-/// The GLSL header for `gl`, or `None` when it is older than OpenGL 3 or
-/// GLES 3 (no `gl_VertexID`, no framebuffer blits).
+/// No-op compatibility hook retained for overlay invalidation callers.
+/// Element `filter: blur(...)` renders directly from reusable scratch FBOs per
+/// frame so live animations and scrolling behind blurred elements never smear.
+pub fn invalidate_blur_cache() {}
+
+/// Computes the halo-expanded paint rect, softened corner radii (rounding square
+/// corners across the blur halo so expanded edges never show hard box seams),
+/// and halo radius in points for an element `filter: blur(sigma)` pass.
+fn element_blur_geometry(
+    rect: Rect,
+    corners: CornerRadius,
+    sigma: f32,
+) -> (Rect, CornerRadius, f32) {
+    let halo = (sigma * 2.0).ceil().min(96.0);
+    let paint_rect = rect.expand(halo);
+    let grow = |c: u8| (f32::from(c) + halo).round().clamp(0.0, 255.0) as u8;
+    let expanded_corners = CornerRadius {
+        nw: grow(corners.nw),
+        ne: grow(corners.ne),
+        se: grow(corners.se),
+        sw: grow(corners.sw),
+    };
+    (paint_rect, expanded_corners, halo)
+}
+
+/// Paint callback shape applying CSS `filter: blur(sigma)` over `rect`
+/// (expanded for its blur halo) using the reusable per-context scratch FBOs.
+pub fn element_blur_shape(
+    rect: Rect,
+    corners: CornerRadius,
+    sigma: f32,
+    opacity: f32,
+    _key_hash: u64,
+    _style_hash: u64,
+) -> Option<egui::Shape> {
+    if !available() || !rect.is_positive() || !sigma.is_finite() || sigma < 0.5 || opacity <= 0.0 {
+        return None;
+    }
+    let (paint_rect, expanded_corners, halo) = element_blur_geometry(rect, corners, sigma);
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        // SAFETY: runs inside egui_glow's paint pass with its GL context current;
+        // GL state and default framebuffer are restored before returning.
+        unsafe {
+            draw_element_blur(&info, painter.gl(), sigma, halo, expanded_corners, opacity);
+        }
+    });
+    Some(egui::Shape::Callback(egui::PaintCallback {
+        rect: paint_rect,
+        callback: Arc::new(callback),
+    }))
+}
+
+fn shader_header_for(is_embedded: bool, major: u32, minor: u32) -> Option<&'static str> {
+    if is_embedded {
+        (major >= 3).then_some("#version 300 es\nprecision highp float;\nprecision highp int;\n")
+    } else if major > 3 || (major == 3 && minor >= 3) {
+        Some("#version 330 core\n")
+    } else if major == 3 && minor == 2 {
+        Some("#version 150 core\n")
+    } else {
+        (major == 3).then_some("#version 130\n")
+    }
+}
+
+/// GLSL version header for OpenGL 3 / GLES 3 (none below GL 3.0 / GLES 3.0).
 pub(super) fn shader_header(gl: &glow::Context) -> Option<&'static str> {
     let v = gl.version();
-    if v.is_embedded {
-        (v.major >= 3).then_some("#version 300 es\nprecision highp float;\nprecision highp int;\n")
-    } else if v.major > 3 || (v.major == 3 && v.minor >= 3) {
-        Some("#version 330 core\n")
-    } else {
-        (v.major == 3).then_some("#version 130\n")
-    }
+    shader_header_for(v.is_embedded, v.major, v.minor)
 }
 
 pub(super) const QUAD_VS: &str = r"
@@ -221,6 +278,7 @@ uniform vec4 u_region;
 uniform vec4 u_box;
 uniform vec4 u_radii;
 uniform float u_opacity;
+uniform float u_feather;
 uniform int u_steps;
 uniform vec4 u_rows[24];
 out vec4 o_color;
@@ -240,7 +298,8 @@ void main() {
     rad = min(rad, min(half_size.x, half_size.y));
     vec2 k = abs(d) - half_size + vec2(rad);
     float dist = length(max(k, vec2(0.0))) + min(max(k.x, k.y), 0.0) - rad;
-    float a = clamp(0.5 - dist, 0.0, 1.0) * u_opacity;
+    float edge = u_feather > 0.0 ? (1.0 - smoothstep(-u_feather, 0.0, dist)) : clamp(0.5 - dist, 0.0, 1.0);
+    float a = edge * u_opacity;
     o_color = vec4(c * a, a);
 }
 ";
@@ -277,6 +336,7 @@ struct Composite {
     bounds: Option<glow::UniformLocation>,
     radii: Option<glow::UniformLocation>,
     opacity: Option<glow::UniformLocation>,
+    feather: Option<glow::UniformLocation>,
     steps: Option<glow::UniformLocation>,
     rows: Option<glow::UniformLocation>,
 }
@@ -408,6 +468,7 @@ impl Gpu {
                 bounds: u(c, "u_box"),
                 radii: u(c, "u_radii"),
                 opacity: u(c, "u_opacity"),
+                feather: u(c, "u_feather"),
                 steps: u(c, "u_steps"),
                 rows: u(c, "u_rows"),
             };
@@ -811,12 +872,187 @@ unsafe fn draw(
                 f32::from(corners.nw) * ppp,
             );
             gl.uniform_1_f32(c.opacity.as_ref(), opacity.clamp(0.0, 1.0));
+            gl.uniform_1_f32(c.feather.as_ref(), 0.0);
             let mut rows = [0.0f32; MAX_STEPS * 12];
             for (i, m) in backdrop.rows.iter().take(MAX_STEPS).enumerate() {
                 rows[i * 12..i * 12 + 12].copy_from_slice(m);
             }
             gl.uniform_1_i32(c.steps.as_ref(), backdrop.rows.len().min(MAX_STEPS) as i32);
             gl.uniform_4_f32_slice(c.rows.as_ref(), &rows);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            restore(gl);
+        }
+    });
+}
+
+/// Draws a live `filter: blur(sigma)` pass for an element box using the
+/// context's reusable scratch FBOs (no cross-frame backbuffer caching, so
+/// scrolling or animated content behind a blurred element never freezes).
+unsafe fn draw_element_blur(
+    info: &egui::PaintCallbackInfo,
+    gl: &Arc<glow::Context>,
+    sigma_pts: f32,
+    halo_pts: f32,
+    corners: CornerRadius,
+    opacity: f32,
+) {
+    let ppp = info.pixels_per_point;
+    let [screen_w, screen_h] = info.screen_size_px.map(|v| v as i32);
+    let r = info.viewport;
+    let bounds = [
+        r.min.x * ppp,
+        screen_h as f32 - r.max.y * ppp,
+        r.width() * ppp,
+        r.height() * ppp,
+    ];
+    let region = info.viewport_in_pixels();
+    let clip = info.clip_rect_in_pixels();
+    let region_px = [
+        region.left_px,
+        region.from_bottom_px,
+        region.width_px,
+        region.height_px,
+    ];
+    let clip_px = [
+        clip.left_px,
+        clip.from_bottom_px,
+        clip.width_px,
+        clip.height_px,
+    ];
+    let blur_px = sigma_pts * ppp;
+    let Some([vis_x, vis_y, vis_w, vis_h]) =
+        visible_region(region_px, clip_px, [screen_w, screen_h])
+    else {
+        return;
+    };
+    let Some([copy_x, copy_y, copy_w, copy_h]) =
+        crop_region(region_px, clip_px, [screen_w, screen_h], blur_px * 0.5)
+    else {
+        return;
+    };
+    let _timer = crate::luna::ui_stats::time_backdrop_pass();
+    let size = [copy_w, copy_h];
+
+    GPU.with(|cell| {
+        let mut all = cell.borrow_mut();
+        let Some(gpu) = all
+            .get_or_insert_with(gl, || unsafe { Gpu::new(gl) })
+            .as_mut()
+        else {
+            return;
+        };
+        let (halvings, sigma) = if blur_px >= 0.5 {
+            plan(blur_px, size)
+        } else {
+            (0, 0.0)
+        };
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.bind_vertex_array(Some(gpu.vao));
+            gl.active_texture(glow::TEXTURE0);
+            let Some(src) = gpu.level(gl, 0, size) else {
+                return restore(gl);
+            };
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src.fbo));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.blit_framebuffer(
+                copy_x,
+                copy_y,
+                copy_x + size[0],
+                copy_y + size[1],
+                0,
+                0,
+                size[0],
+                size[1],
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.use_program(Some(gpu.pass.program));
+            let (mut tex, mut at) = (src, size);
+            for i in 1..=halvings as usize {
+                let next = [(at[0] + 1) / 2, (at[1] + 1) / 2];
+                let Some(dst) = gpu.level(gl, i, next) else {
+                    return restore(gl);
+                };
+                gpu.run(gl, (tex, at), (dst, next), [0.0, 0.0], &[1.0]);
+                (tex, at) = (dst, next);
+            }
+            if sigma >= 0.3 {
+                let (weights, len) = gaussian_weights(sigma);
+                let Some(mid) = Gpu::grow(gl, &mut gpu.scratch, at) else {
+                    return restore(gl);
+                };
+                gpu.run(gl, (tex, at), (mid, at), [1.0, 0.0], &weights[..len]);
+                gpu.run(gl, (mid, at), (tex, at), [0.0, 1.0], &weights[..len]);
+            }
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, screen_w, screen_h);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+            let c = &gpu.composite;
+            gl.use_program(Some(c.program));
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex.texture));
+            let ndc = |x: f32, y: f32| {
+                [
+                    x / screen_w as f32 * 2.0 - 1.0,
+                    y / screen_h as f32 * 2.0 - 1.0,
+                ]
+            };
+            let qx0 = vis_x.saturating_sub(1).clamp(0, screen_w);
+            let qy0 = vis_y.saturating_sub(1).clamp(0, screen_h);
+            let qx1 = vis_x
+                .saturating_add(vis_w)
+                .saturating_add(1)
+                .clamp(0, screen_w);
+            let qy1 = vis_y
+                .saturating_add(vis_h)
+                .saturating_add(1)
+                .clamp(0, screen_h);
+            let lo = ndc(qx0 as f32, qy0 as f32);
+            let hi = ndc(qx1 as f32, qy1 as f32);
+            gl.uniform_4_f32(c.quad.as_ref(), lo[0], lo[1], hi[0], hi[1]);
+            gl.uniform_1_i32(c.tex.as_ref(), 0);
+            gl.uniform_2_f32(c.tex_size.as_ref(), tex.size[0] as f32, tex.size[1] as f32);
+            gl.uniform_2_f32(c.src_size.as_ref(), at[0] as f32, at[1] as f32);
+            gl.uniform_4_f32(
+                c.region.as_ref(),
+                copy_x as f32,
+                copy_y as f32,
+                size[0] as f32,
+                size[1] as f32,
+            );
+            gl.uniform_4_f32(
+                c.bounds.as_ref(),
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                bounds[3],
+            );
+            gl.uniform_4_f32(
+                c.radii.as_ref(),
+                f32::from(corners.sw) * ppp,
+                f32::from(corners.se) * ppp,
+                f32::from(corners.ne) * ppp,
+                f32::from(corners.nw) * ppp,
+            );
+            gl.uniform_1_f32(c.opacity.as_ref(), opacity.clamp(0.0, 1.0));
+            gl.uniform_1_f32(c.feather.as_ref(), (halo_pts * ppp).max(1.0));
+            gl.uniform_1_i32(c.steps.as_ref(), 0);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             restore(gl);
         }
@@ -947,5 +1183,31 @@ mod tests {
         let c = Arc::new(3u32);
         assert_eq!(*cache.get_or_insert_with(&c, || 30), 30);
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn shader_header_uses_150_core_for_opengl_3_2_and_330_for_3_3_plus() {
+        assert_eq!(shader_header_for(false, 3, 2), Some("#version 150 core\n"));
+        assert_eq!(shader_header_for(false, 3, 3), Some("#version 330 core\n"));
+        assert_eq!(shader_header_for(false, 4, 1), Some("#version 330 core\n"));
+        assert_eq!(shader_header_for(false, 3, 1), Some("#version 130\n"));
+        assert_eq!(shader_header_for(false, 2, 1), None);
+        assert_eq!(
+            shader_header_for(true, 3, 0),
+            Some("#version 300 es\nprecision highp float;\nprecision highp int;\n")
+        );
+        assert_eq!(shader_header_for(true, 2, 0), None);
+    }
+
+    #[test]
+    fn element_blur_geometry_softens_square_corners_across_halo() {
+        let base = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 40.0));
+        let (expanded, corners, halo) = element_blur_geometry(base, CornerRadius::ZERO, 8.0);
+        assert_eq!(halo, 16.0);
+        assert_eq!(expanded, base.expand(16.0));
+        assert_eq!(corners, CornerRadius::same(16));
+
+        let (_, rounded, _) = element_blur_geometry(base, CornerRadius::same(12), 8.0);
+        assert_eq!(rounded, CornerRadius::same(28));
     }
 }

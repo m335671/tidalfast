@@ -535,53 +535,51 @@ pub(crate) fn selected_sort(app: &App, shelf: Filter) -> LibrarySort {
 
 /// Offer only the sort modes supported by this shelf and queue the selected change.
 fn sort_menu(app: &mut App, response: &egui::Response, shelf: Filter, selected: LibrarySort) {
-    let locale = app.locale;
-    let labels = [
-        (LibrarySort::Library, gettext(locale, "Library order")),
-        (
-            LibrarySort::RecentlyPlayed,
-            gettext(locale, "Recently played"),
-        ),
-        (LibrarySort::Name, gettext(locale, "Name")),
-        (
-            LibrarySort::RecentlyAdded,
-            gettext(locale, "Recently added"),
-        ),
-        (LibrarySort::Local, gettext(locale, "Local custom order")),
-        (LibrarySort::Tidal, gettext(locale, "TIDAL order")),
-    ];
-    crate::ui::widgets::menu_popup(response)
-        .frame(super::widgets::menu_frame(&app.palette))
-        .show(|ui| {
-            let width = labels
-                .iter()
-                .map(|(_, label)| {
-                    ui.painter()
-                        .layout_no_wrap(label.to_string(), theme::regular(13.5), app.palette.text)
-                        .size()
-                        .x
-                })
-                .fold(140.0_f32, f32::max)
-                + 52.0;
-            ui.set_width(width.min(ui.ctx().content_rect().width() - 24.0));
-            for (sort, label) in &labels {
-                if !sort.supports(shelf)
-                    || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
-                    || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
-                {
-                    continue;
-                }
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    (*sort == selected).then_some(Icon::Check),
-                    label,
-                ) {
-                    app.actions
-                        .push(Action::SetLibrarySort { shelf, sort: *sort });
-                }
+    super::widgets::show_menu_popup(response, None, app.palette, |ui| {
+        let locale = app.locale;
+        let labels = [
+            (LibrarySort::Library, gettext(locale, "Library order")),
+            (
+                LibrarySort::RecentlyPlayed,
+                gettext(locale, "Recently played"),
+            ),
+            (LibrarySort::Name, gettext(locale, "Name")),
+            (
+                LibrarySort::RecentlyAdded,
+                gettext(locale, "Recently added"),
+            ),
+            (LibrarySort::Local, gettext(locale, "Local custom order")),
+            (LibrarySort::Tidal, gettext(locale, "TIDAL order")),
+        ];
+        let width = labels
+            .iter()
+            .map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), theme::regular(13.5), app.palette.text)
+                    .size()
+                    .x
+            })
+            .fold(140.0_f32, f32::max)
+            + 52.0;
+        ui.set_width(width.min(ui.ctx().content_rect().width() - 24.0));
+        for (sort, label) in &labels {
+            if !sort.supports(shelf)
+                || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
+                || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
+            {
+                continue;
             }
-        });
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                (*sort == selected).then_some(Icon::Check),
+                label,
+            ) {
+                app.actions
+                    .push(Action::SetLibrarySort { shelf, sort: *sort });
+            }
+        }
+    });
 }
 
 fn saved_time(value: Option<&str>) -> Option<i64> {
@@ -694,13 +692,14 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
         &palette,
         "sidebar-music",
         Icon::Music,
-        gettext(locale, "Music").as_ref(),
+        gettext(locale, "Home").as_ref(),
         page == Page::Home,
     )
     .clicked()
     {
         app.actions.push(Action::Open(Page::Home));
     }
+    feed_row(app, ui, &palette, &page, true);
     if rail_button(
         ui,
         &palette,
@@ -713,8 +712,6 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::Open(super::explore::page()));
     }
-    feed_row(app, ui, &palette, &page, true);
-    let upload_shown = upload_row(app, ui, &palette, &page, true);
     let collection = rail_button(
         ui,
         &palette,
@@ -726,10 +723,10 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
     // TIDAL's collapsed sidebar keeps its rows and the Collection submenu
     // in the page (their words hidden): plugins find and rewrite them.
     collection_flyout(app, ui, &collection, collection.rect.right() + 4.0, true);
+    let studio_rect = studio_row(app, ui, &palette, &page, true);
     if super::plugin_dom::on() {
-        let row = collection.rect;
-        note_nav_items(app, &page, upload_shown, |i, last| {
-            row.translate(vec2(0.0, -row.height() * (last - i) as f32))
+        note_nav_items(app, &page, |i, last| {
+            studio_rect.translate(vec2(0.0, -studio_rect.height() * (last - i) as f32))
         });
     }
 
@@ -807,12 +804,16 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                 });
                 let drop_hover = drop_target == Some(index);
                 if ui.is_rect_visible(rect) {
+                    let active = entry.page == page;
+                    let playing = context_playing
+                        && entry_is_playing_context(entry, playing_context.as_deref());
                     let hover = crate::motion::progress(
                         ui.ctx(),
                         response.id.with("hover"),
                         response.hovered(),
                         crate::motion::tidal::HOVER,
                     );
+                    let _ = super::plugin_dom::library_row(rect, active, playing);
                     if drop_hover {
                         ui.painter().rect_filled(
                             rect,
@@ -825,17 +826,20 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                             egui::Stroke::new(1.5, palette.accent),
                             egui::StrokeKind::Inside,
                         );
-                    } else if entry.page == page {
-                        ui.painter().rect_filled(
+                    } else {
+                        let (hover_fill, selected_fill) = row_fills(&palette);
+                        let fill = if active {
+                            selected_fill
+                        } else if hover > 0.0 {
+                            hover_fill.gamma_multiply(hover)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        super::plugin_dom::paint_library_row(
+                            ui,
                             rect,
                             CornerRadius::same(12),
-                            palette.nav_selected(),
-                        );
-                    } else if hover > 0.0 {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(12),
-                            palette.nav_hover().gamma_multiply(hover),
+                            fill,
                         );
                     }
                     let cover = Rect::from_center_size(rect.center(), Vec2::splat(ROW_ART));
@@ -848,9 +852,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui) {
                         Icon::Music,
                         Some(app.backend.art()),
                     );
-                    if context_playing
-                        && entry_is_playing_context(entry, playing_context.as_deref())
-                    {
+                    if playing {
                         ui.painter().rect_filled(
                             cover,
                             CornerRadius::same(2),
@@ -985,24 +987,25 @@ fn slide(ctx: &egui::Context, width: f32) -> Option<f32> {
 fn panel_fill(ctx: &egui::Context, palette: &theme::Palette) -> egui::Color32 {
     let key = crate::luna::dom_anchors::keys::SIDEBAR;
     let fill = super::plugin_dom::surface(key, super::mod_shell::ground(palette.window, 77));
+    if let Some(look) = glass(ctx) {
+        return look.fill_or(fill);
+    }
     if !over_page(ctx) {
         return fill;
     }
-    match glass(ctx) {
-        Some(look) => look.fill_or(fill),
-        None => super::plugin_dom::frosted(key, fill, palette.window),
-    }
+    super::plugin_dom::frosted(key, fill, palette.window)
 }
 
-/// The sidebar's look when a theme lays it over the page as glass whose
-/// backdrop filter is drawn (Lunallena's `backdrop-filter: blur(35px)
-/// saturate(2.5)` card over the header art).
+/// The sidebar's look when a theme lays it over the page or a see-through
+/// wallpaper as glass whose backdrop filter is drawn.
 fn glass(ctx: &egui::Context) -> Option<std::sync::Arc<super::plugin_dom::AnchorLook>> {
-    if !over_page(ctx) {
+    let key = crate::luna::dom_anchors::keys::SIDEBAR;
+    if !(over_page(ctx) || super::plugin_dom::page_see_through())
+        || !super::plugin_dom::has_backdrop(key)
+    {
         return None;
     }
-    super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR)
-        .filter(|l| l.backdrop.is_some())
+    super::plugin_dom::anchor_look(key).filter(|l| l.backdrop.is_some())
 }
 
 /// The glass's backdrop filter in the slot reserved under the panel: the
@@ -1182,26 +1185,29 @@ fn edge_line(ui: &egui::Ui, palette: &theme::Palette, edge: Rect, card: bool, sh
         .as_ref()
         .and_then(|l| l.sides)
         .map_or(0.0, |(widths, _)| widths[1].max(0.0));
-    // The navigation's own right border (the Catppuccin flavours'
-    // `[aria-label="Navigation sidebar"] { border-right: 1px solid }`) paints
-    // natively and replaces the default 1 px divider.
+    // The navigation's own borders (single-side or multi-side solid/styled)
+    // paint natively and replace the default 1 px divider.
     let mut nav_border_painted = false;
     if let Some(look) = super::plugin_dom::anchor_look(crate::luna::dom_anchors::keys::SIDEBAR_NAV)
-        && let Some((widths, color)) = look.sides
         && look.glow.is_none()
-        && widths[0] == 0.0
-        && widths[2] == 0.0
-        && widths[3] == 0.0
-        && widths[1] > 0.0
     {
-        super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
-        let right = edge.right() - border;
-        ui.painter().rect_filled(
-            Rect::from_x_y_ranges((right - widths[1])..=right, edge.y_range()),
-            0.0,
-            color,
-        );
-        nav_border_painted = true;
+        let nav_rect = Rect::from_min_max(edge.min, pos2(edge.right() - border, edge.bottom()));
+        if let Some(styled) = look.sides_styled.filter(|s| s.has_visible_side()) {
+            super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
+            super::plugin_dom::paint_sides_styled(
+                ui.painter(),
+                nav_rect,
+                CornerRadius::ZERO,
+                &styled,
+            );
+            nav_border_painted = true;
+        } else if let Some((widths, color)) = look.sides
+            && widths.iter().any(|w| *w > 0.0)
+        {
+            super::plugin_dom::claim_border_of(crate::luna::dom_anchors::keys::SIDEBAR_NAV);
+            super::plugin_dom::paint_sides(ui.painter(), nav_rect, widths, color);
+            nav_border_painted = true;
+        }
     }
     let themed_border_override = nav_border_painted
         || (super::plugin_dom::on()
@@ -1603,15 +1609,25 @@ fn shelf_data_hash(app: &App, filter: Filter, sort: LibrarySort, grid: bool, rai
             app.library.albums.items.len().hash(&mut h);
         }
         Filter::Artists => {
-            app.library.artists.items.len().hash(&mut h);
-            for artist in &app.library.artists.items {
-                artist.id.hash(&mut h);
-                artist.name.hash(&mut h);
-                artist
-                    .images
-                    .first()
-                    .map(|img| img.url.as_str())
-                    .hash(&mut h);
+            app.library.artists.revision.hash(&mut h);
+            app.library.artists.after.hash(&mut h);
+            let artists = &app.library.artists.items;
+            artists.len().hash(&mut h);
+            (artists.as_ptr() as usize).hash(&mut h);
+            let hash_artist =
+                |artist: &crate::api::models::Artist,
+                 h: &mut std::collections::hash_map::DefaultHasher| {
+                    artist.id.hash(h);
+                    artist.name.hash(h);
+                    artist.images.first().map(|img| img.url.as_str()).hash(h);
+                };
+            if artists.len() <= 8 {
+                for artist in artists {
+                    hash_artist(artist, &mut h);
+                }
+            } else {
+                hash_artist(&artists[0], &mut h);
+                hash_artist(&artists[artists.len() - 1], &mut h);
             }
         }
         Filter::Mixes => {
@@ -1985,47 +2001,182 @@ fn feed_dot(ui: &mut egui::Ui, button: Rect) {
     }
 }
 
-/// TIDAL's Upload row (an up arrow) between Feed and Collection. TIDAL's
-/// "Hide Uploads tab" hides it, as it hides Home's Uploads tab. Returns
-/// whether it was drawn.
-fn upload_row(
+/// TIDAL 2.49.0's Studio row with the signed-in user's 24 px circular avatar.
+/// Never hidden by `hide_uploads_tab` (Uploads now lives inside Studio).
+fn studio_row(
     app: &mut App,
     ui: &mut egui::Ui,
     palette: &Palette,
     page: &Page,
     rail: bool,
-) -> bool {
-    if app.settings.hide_uploads_tab {
-        return false;
+) -> Rect {
+    let test = "sidebar-studio";
+    let key = crate::luna::dom_anchors::keys::sidebar_item(test);
+    let shown = super::plugin_dom::shown(&key);
+    if shown == super::plugin_dom::Shown::Gone {
+        super::plugin_dom::nav_row_drawn(test, None);
+        return ui
+            .allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover())
+            .0;
     }
-    let label = gettext(app.locale, "Upload");
-    let active = *page == Page::Uploads;
-    let response = if rail {
-        rail_button(
-            ui,
-            palette,
-            "sidebar-uploads",
-            Icon::ArrowUp,
-            label.as_ref(),
-            active,
-        )
+    let active = matches!(
+        page,
+        Page::Studio | Page::Insights | Page::Uploads | Page::UploadFolder(_)
+    );
+    let label = nav_label(test, std::borrow::Cow::Borrowed("Studio"));
+    let avatar_url = app
+        .studio
+        .home
+        .get()
+        .and_then(|home| home.avatar_url.clone())
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            app.user
+                .as_ref()
+                .and_then(|user| pick_image(&user.images, app.art_px(24.0)).map(str::to_string))
+        });
+    if rail {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let rect = Rect::from_center_size(row.center(), vec2(RAIL_BUTTON_WIDTH, 40.0));
+        super::plugin_dom::nav_row_drawn(test, Some(rect));
+        let id = ui.id().with("rail-button-studio");
+        if shown != super::plugin_dom::Shown::Drawn {
+            let _ = ui.interact(rect, id, Sense::hover());
+            return rect;
+        }
+        let response = ui.interact(rect, id, Sense::click());
+        if ui.is_rect_visible(rect) {
+            let hover = crate::motion::progress(
+                ui.ctx(),
+                response.id.with("hover"),
+                response.hovered(),
+                crate::motion::tidal::HOVER,
+            );
+            let selected = crate::motion::progress(
+                ui.ctx(),
+                response.id.with("selected"),
+                active,
+                crate::motion::tidal::HOVER,
+            );
+            let (hover_fill, selected_fill) = row_fills(palette);
+            let fill =
+                crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
+            if fill.a() > 0 {
+                ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
+            }
+            let avatar_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
+            super::widgets::paint_cover(
+                ui,
+                palette,
+                avatar_url.as_deref(),
+                avatar_rect,
+                12.0,
+                Icon::User,
+                Some(app.backend.art()),
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                active,
+                label.as_ref(),
+            )
+        });
+        theme::focus_ring(ui, &response);
+        if response.on_hover_text(label.as_ref()).clicked() {
+            app.actions.push(Action::Open(Page::Studio));
+        }
+        return rect;
+    }
+
+    let [above, _, below, _] = super::plugin_dom::margins(&key);
+    if let Some(above) = above {
+        ui.add_space(above);
+    }
+    let size = vec2(ui.available_width(), 40.0);
+    let (row, response) = if shown == super::plugin_dom::Shown::Drawn {
+        ui.allocate_exact_size(size, Sense::click())
     } else {
-        let shown = nav_label("sidebar-uploads", label);
-        nav_row(
-            ui,
-            palette,
-            "sidebar-uploads",
-            // TIDAL desktop's plain arrow.
-            Icon::ArrowUp,
-            &shown,
-            active,
-            false,
-        )
+        ui.add_enabled_ui(false, |ui| ui.allocate_exact_size(size, Sense::hover()))
+            .inner
     };
-    if response.clicked() {
-        app.actions.push(Action::Open(Page::Uploads));
+    if let Some(below) = below {
+        ui.add_space(below);
     }
-    true
+    let rect = Rect::from_min_max(
+        pos2(row.left() + 16.0, row.top()),
+        pos2(row.right() - 16.0, row.bottom()),
+    );
+    super::plugin_dom::nav_row_drawn(test, Some(rect));
+    if shown != super::plugin_dom::Shown::Drawn {
+        return row;
+    }
+    let active = active && !super::plugin_dom::class_removed(&key, "_selected_");
+    if ui.is_rect_visible(rect) {
+        let hover = crate::motion::progress(
+            ui.ctx(),
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::tidal::HOVER,
+        );
+        let selected = crate::motion::progress(
+            ui.ctx(),
+            response.id.with("selected"),
+            active,
+            crate::motion::tidal::HOVER,
+        );
+        let (hover_fill, selected_fill) = row_fills(palette);
+        let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
+        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
+        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
+        super::plugin_dom::scaled(ui, &key, rect, |ui| {
+            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
+            let avatar_rect = Rect::from_center_size(
+                pos2(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(24.0),
+            );
+            super::widgets::paint_cover(
+                ui,
+                palette,
+                avatar_url.as_deref(),
+                avatar_rect,
+                12.0,
+                Icon::User,
+                Some(app.backend.art()),
+            );
+            let label_key = crate::luna::dom_anchors::keys::sidebar_item_label(test);
+            let words = super::plugin_dom::look_text(
+                &label_key,
+                super::plugin_dom::anchor_look(&label_key).as_deref(),
+                color,
+            );
+            if super::plugin_dom::shown(&label_key) == super::plugin_dom::Shown::Drawn {
+                ui.painter().text(
+                    pos2(rect.left() + 40.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label.as_ref(),
+                    theme::semibold(14.0),
+                    words,
+                );
+            }
+        });
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            active,
+            label.as_ref(),
+        )
+    });
+    theme::focus_ring(ui, &response);
+    if response.clicked() {
+        app.actions.push(Action::Open(Page::Studio));
+    }
+    row
 }
 
 /// One row of TIDAL's navigation group: 208 x 40 at 16 from the edge,
@@ -2075,6 +2226,7 @@ fn nav_row(
     if shown != super::plugin_dom::Shown::Drawn {
         return response;
     }
+    super::plugin_dom::note_focus_widget(response.id, &key, false);
     // A plugin that took the row's `_selected_` class (AltPlay showing its
     // own page over this one) unselects it.
     let active = active
@@ -2114,16 +2266,14 @@ fn nav_row(
                 pos2(rect.left() + 20.0, rect.center().y),
                 Vec2::splat(18.0),
             );
+            let icon_key = crate::luna::dom_anchors::keys::sidebar_item_icon(test);
             // A theme's colour for the row's `svg` (TidalCustomTheme's dark
             // red), else the row's.
-            let ink = super::plugin_dom::sidebar_icon(
-                &crate::luna::dom_anchors::keys::sidebar_item_icon(test),
-            )
-            .unwrap_or(color);
+            let ink = super::plugin_dom::sidebar_icon(&icon_key).unwrap_or(color);
             let shows =
                 |key: &str| super::plugin_dom::shown(key) == super::plugin_dom::Shown::Drawn;
-            if shows(&crate::luna::dom_anchors::keys::sidebar_item_icon(test)) {
-                icon.image(ink, 18.0).paint_at(ui, icon_rect);
+            if shows(&icon_key) {
+                super::plugin_dom::paint_themed_icon(ui, &icon_key, icon, icon_rect, 18.0, ink);
             }
             // A theme's colour for the row's words themselves.
             let label_key = crate::luna::dom_anchors::keys::sidebar_item_label(test);
@@ -2141,20 +2291,23 @@ fn nav_row(
                     words,
                 );
             }
-            if chevron && shows(&crate::luna::dom_anchors::keys::sidebar_item_arrow(test)) {
+            let arrow_key = crate::luna::dom_anchors::keys::sidebar_item_arrow(test);
+            if chevron && shows(&arrow_key) {
                 // A theme's colour for TIDAL's `svg._arrowRight_` (Tidal
                 // Light's black): its `fill`, else its `color`, as for the
                 // row's icon.
-                let ink = super::plugin_dom::sidebar_icon(
-                    &crate::luna::dom_anchors::keys::sidebar_item_arrow(test),
-                )
-                .unwrap_or(palette.tertiary());
-                Icon::ChevronRight.image(ink, 16.0).paint_at(
+                let ink = super::plugin_dom::sidebar_icon(&arrow_key)
+                    .unwrap_or_else(|| palette.tertiary());
+                super::plugin_dom::paint_themed_icon(
                     ui,
+                    &arrow_key,
+                    Icon::ChevronRight,
                     Rect::from_center_size(
                         pos2(rect.right() - 16.0, rect.center().y),
                         Vec2::splat(16.0),
                     ),
+                    16.0,
+                    ink,
                 );
             }
         });
@@ -2226,6 +2379,8 @@ fn rail_button(
         return ui.interact(rect, id, Sense::hover());
     }
     let response = ui.interact(rect, id, Sense::click());
+    super::plugin_dom::note_focus_widget(response.id, &key, false);
+    let active = active && !super::plugin_dom::class_removed(&key, "_selected_");
     if ui.is_rect_visible(rect) {
         let hover = crate::motion::progress(
             ui.ctx(),
@@ -2241,12 +2396,25 @@ fn rail_button(
         );
         let (hover_fill, selected_fill) = row_fills(palette);
         let fill = crate::motion::blend(hover_fill.gamma_multiply(hover), selected_fill, selected);
-        if fill.a() > 0 {
-            ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
-        }
-        let color = crate::motion::blend(palette.secondary, palette.text, hover.max(selected));
-        icon.image(color, 18.0)
-            .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(18.0)));
+        let dark_root = ui.ctx().theme() == egui::Theme::Dark;
+        let color = crate::motion::blend(idle_nav_ink(palette, dark_root), palette.text, hover);
+        let color = crate::motion::blend(color, selected_nav_ink(palette, dark_root), selected);
+        super::plugin_dom::scaled(ui, &key, rect, |ui| {
+            let look = super::plugin_dom::paint_part(ui, &key, rect, CornerRadius::same(12), fill);
+            let color = super::plugin_dom::look_text(&key, look.as_deref(), color);
+            let icon_key = crate::luna::dom_anchors::keys::sidebar_item_icon(test);
+            if super::plugin_dom::shown(&icon_key) == super::plugin_dom::Shown::Drawn {
+                let ink = super::plugin_dom::sidebar_icon(&icon_key).unwrap_or(color);
+                super::plugin_dom::paint_themed_icon(
+                    ui,
+                    &icon_key,
+                    icon,
+                    Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+                    18.0,
+                    ink,
+                );
+            }
+        });
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
@@ -2260,25 +2428,14 @@ fn rail_button(
 /// is theirs, with where each was drawn this frame; `fallback(i, last)` is
 /// the box of row `i` of `last + 1` that did not say. The rail has the same
 /// rows: TIDAL's collapsed sidebar keeps them and hides their words.
-fn note_nav_items(
-    app: &App,
-    page: &Page,
-    upload_shown: bool,
-    fallback: impl Fn(usize, usize) -> Rect,
-) {
+fn note_nav_items(app: &App, page: &Page, fallback: impl Fn(usize, usize) -> Rect) {
     let locale = app.locale;
     let items = [
         (
             "sidebar-music",
-            gettext(locale, "Music"),
+            gettext(locale, "Home"),
             "/",
             *page == Page::Home,
-        ),
-        (
-            "sidebar-explore",
-            gettext(locale, "Explore"),
-            "/explore",
-            super::explore::is_explore(page),
         ),
         (
             "sidebar-feed",
@@ -2287,10 +2444,10 @@ fn note_nav_items(
             *page == Page::Feed,
         ),
         (
-            "sidebar-uploads",
-            gettext(locale, "Upload"),
-            "/your-uploads",
-            *page == Page::Uploads,
+            "sidebar-explore",
+            gettext(locale, "Explore"),
+            "/explore",
+            super::explore::is_explore(page),
         ),
         (
             "sidebar-collection-menu",
@@ -2298,11 +2455,16 @@ fn note_nav_items(
             "/my-collection",
             collection_active(page),
         ),
+        (
+            "sidebar-studio",
+            std::borrow::Cow::Borrowed("Studio"),
+            "/studio",
+            matches!(
+                page,
+                Page::Studio | Page::Insights | Page::Uploads | Page::UploadFolder(_)
+            ),
+        ),
     ];
-    let items: Vec<_> = items
-        .into_iter()
-        .filter(|(test, ..)| upload_shown || *test != "sidebar-uploads")
-        .collect();
     let last = items.len() - 1;
     let drawn: Vec<_> = items
         .iter()
@@ -2632,8 +2794,8 @@ fn navigation_moved(app: &mut App, ui: &mut egui::Ui) {
     super::topbar::moved(ui, shift, |ui| navigation(app, ui));
 }
 
-/// The navigation group: Music, Explore, Feed, Upload and the Collection
-/// (its flyout, or with TIDAL's "Show collection in sidebar" its pages as rows).
+/// The navigation group: Home, Feed, Explore, Collection (its flyout, or with
+/// TIDAL's "Show collection in sidebar" its pages as rows), and Studio.
 fn navigation(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let page = app.page().clone();
@@ -2643,7 +2805,7 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
         &palette,
         "sidebar-music",
         Icon::Music,
-        &nav_label("sidebar-music", gettext(locale, "Music")),
+        &nav_label("sidebar-music", gettext(locale, "Home")),
         page == Page::Home,
         false,
     )
@@ -2651,6 +2813,7 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::Open(Page::Home));
     }
+    feed_row(app, ui, &palette, &page, false);
     if nav_row(
         ui,
         &palette,
@@ -2664,12 +2827,10 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::Open(super::explore::page()));
     }
-    feed_row(app, ui, &palette, &page, false);
-    let upload_shown = upload_row(app, ui, &palette, &page, false);
     let collection_active = collection_active(&page);
     // TIDAL's "Show collection in sidebar": the collection's pages as rows of
     // their own instead of the Collection row and its flyout.
-    let collection = if app.settings.collection_in_sidebar {
+    if app.settings.collection_in_sidebar {
         // TIDAL heads the rows with "Collection", styled as "All playlists",
         // in the words plugins left on its heading.
         let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
@@ -2684,12 +2845,6 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
             theme::medium(14.0),
             palette.tertiary(),
         );
-        // Plugins find the rows above from this one, one row height apart:
-        // it starts where Feed ends.
-        let first = Some(Rect::from_min_size(
-            heading.min,
-            vec2(heading.width(), 40.0),
-        ));
         let dom = super::plugin_dom::on();
         let mut rows = Vec::new();
         for (index, (icon, label, target)) in collection_items(locale).into_iter().enumerate() {
@@ -2732,39 +2887,23 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
             };
             super::plugin_dom::note(|f| f.sidebar.collection = Some(section));
         }
-        first
     } else {
-        None
-    };
-    let collection = match collection {
-        Some(rect) => rect,
-        None => {
-            let row = nav_row(
-                ui,
-                &palette,
-                "sidebar-collection-menu",
-                // TIDAL desktop's slant and two bars.
-                Icon::Collection,
-                &nav_label("sidebar-collection-menu", gettext(locale, "Collection")),
-                collection_active,
-                true,
-            );
-            collection_flyout(app, ui, &row, row.rect.right() - 16.0 + 4.0, true);
-            row.rect
-        }
-    };
+        let row = nav_row(
+            ui,
+            &palette,
+            "sidebar-collection-menu",
+            // TIDAL desktop's slant and two bars.
+            Icon::Collection,
+            &nav_label("sidebar-collection-menu", gettext(locale, "Collection")),
+            collection_active,
+            true,
+        );
+        collection_flyout(app, ui, &row, row.rect.right() - 16.0 + 4.0, true);
+    }
     if super::plugin_dom::on() {
-        // The rows just drawn, top to bottom, end at the collection row.
-        note_nav_items(app, &page, upload_shown, |i, last| {
-            collection
-                .translate(vec2(0.0, -collection.height() * (last - i) as f32))
-                .shrink2(vec2(16.0, 0.0))
-        });
-        // Plugin links after the Collection entry (AltPlay, after its
-        // wrapper), then at the end of the fixed navigation (miniplayer's
-        // button), then of the sidebar's content. They continue TIDAL's
-        // column of 40-point rows, with no gap of their own before them.
-        let slots = [
+        // Plugin links inserted directly after the Collection entry (e.g.
+        // AltPlay after its wrapper) sit right below Collection, before Studio.
+        let after_collection = [
             (
                 crate::luna::dom_anchors::keys::COLLECTION_WRAPPER.to_string(),
                 crate::luna::dom::Position::After,
@@ -2773,31 +2912,36 @@ fn navigation(app: &mut App, ui: &mut egui::Ui) {
                 crate::luna::dom_anchors::keys::sidebar_item("sidebar-collection-menu"),
                 crate::luna::dom::Position::After,
             ),
-            // `div#sidebar-content._fixedNavigation_` (one element in
-            // TIDAL 2.46.0).
-            (
-                crate::luna::dom_anchors::keys::FIXED_NAV.to_string(),
-                crate::luna::dom::Position::Append,
-            ),
         ];
-        if slots
+        if after_collection
             .iter()
             .any(|(key, position)| super::plugin_slots::any_at(key, *position))
         {
             ui.add_space(-ui.spacing().item_spacing.y);
+            for (key, position) in after_collection {
+                super::plugin_slots::inline(ui, &key, position);
+            }
         }
-        for (key, position) in slots {
-            // TIDAL's fixed navigation lays its content 16 points in, where
-            // the nav rows start (miniplayer's button, with its own 8 point
-            // margin, sits at 24).
-            if key == crate::luna::dom_anchors::keys::FIXED_NAV && super::plugin_slots::any(&key) {
+    }
+    let studio_rect = studio_row(app, ui, &palette, &page, false);
+    if super::plugin_dom::on() {
+        // The rows just drawn, top to bottom, end at the Studio row.
+        note_nav_items(app, &page, |i, last| {
+            studio_rect
+                .translate(vec2(0.0, -studio_rect.height() * (last - i) as f32))
+                .shrink2(vec2(16.0, 0.0))
+        });
+        // `div#sidebar-content._fixedNavigation_` append slot (e.g.
+        // miniplayer's button at the end of fixed navigation).
+        let fixed_nav = crate::luna::dom_anchors::keys::FIXED_NAV;
+        if super::plugin_slots::any_at(fixed_nav, crate::luna::dom::Position::Append) {
+            ui.add_space(-ui.spacing().item_spacing.y);
+            if super::plugin_slots::any(fixed_nav) {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    super::plugin_slots::inline(ui, &key, position);
+                    super::plugin_slots::inline(ui, fixed_nav, crate::luna::dom::Position::Append);
                 });
-                continue;
             }
-            super::plugin_slots::inline(ui, &key, position);
         }
     }
 }
@@ -2892,37 +3036,27 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
             )
         })
         .inner;
-    crate::ui::widgets::menu_popup(&create_button)
-        .frame(super::widgets::menu_frame(&palette))
-        .show(|ui| {
-            ui.set_min_width(super::menus::MENU_WIDTH);
-            ui.set_max_width(super::menus::MENU_WIDTH);
-            if super::widgets::menu_icon_row(
-                ui,
-                &palette,
-                Icon::NotePlus,
-                &gettext(locale, "Playlist"),
-            ) {
-                app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
-                    name: String::new(),
-                    public: false,
-                    add_uris: Vec::new(),
-                    description: String::new(),
-                }));
-            }
-            if super::widgets::menu_icon_row(
-                ui,
-                &palette,
-                Icon::FolderPlus,
-                &gettext(locale, "Folder"),
-            ) {
-                app.actions.push(Action::ShowDialog(Dialog::FolderName {
-                    id: None,
-                    name: String::new(),
-                    move_playlist: None,
-                }));
-            }
-        });
+    super::widgets::show_menu_popup(&create_button, None, palette, |ui| {
+        ui.set_min_width(super::menus::MENU_WIDTH);
+        ui.set_max_width(super::menus::MENU_WIDTH);
+        if super::widgets::menu_icon_row(ui, &palette, Icon::NotePlus, &gettext(locale, "Playlist"))
+        {
+            app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
+                name: String::new(),
+                public: false,
+                add_uris: Vec::new(),
+                description: String::new(),
+            }));
+        }
+        if super::widgets::menu_icon_row(ui, &palette, Icon::FolderPlus, &gettext(locale, "Folder"))
+        {
+            app.actions.push(Action::ShowDialog(Dialog::FolderName {
+                id: None,
+                name: String::new(),
+                move_playlist: None,
+            }));
+        }
+    });
     let sort_rect = Rect::from_center_size(pos2(sort_x, header.top() + 35.0), Vec2::splat(24.0));
     // The buttons' boxes as TIDAL's: their 16-point icons.
     let icon_box =
@@ -2951,7 +3085,7 @@ fn list_header(app: &mut App, ui: &mut egui::Ui, filter: Filter, sort: LibrarySo
 /// TIDAL's "Show collection in sidebar" the "Collection" heading above the
 /// nine collection rows.
 fn navigation_height(app: &App) -> f32 {
-    let rows = 3 + usize::from(!app.settings.hide_uploads_tab);
+    let rows = 4;
     let collection = if app.settings.collection_in_sidebar {
         COLLECTION_HEADING_HEIGHT + COLLECTION_ROW_IDS.len() as f32 * NAV_ROW_HEIGHT
     } else {
@@ -3104,6 +3238,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let playing_name = palette.playing_name(super::player_bar::playing_quality(app));
     let current_page = app.page().clone();
 
+    let prev_scroll_style = super::apply_scrollbar_theme(ui);
     crate::autoscroll::show(
         ui,
         egui::ScrollArea::vertical()
@@ -3111,6 +3246,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             .auto_shrink([false, false]),
         egui::Vec2b::new(false, true),
         |ui| {
+            if let Some(prev) = &prev_scroll_style {
+                *ui.style_mut() = (**prev).clone();
+            }
             if scrolls_with_list {
                 navigation_moved(app, ui);
                 list_header(app, ui, filter, sort);
@@ -3497,6 +3635,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             }
         },
     );
+    if let Some(prev) = prev_scroll_style {
+        *ui.style_mut() = (*prev).clone();
+    }
 }
 
 const EXPANDED_ART_GAP: f32 = 10.0;
@@ -3805,92 +3946,86 @@ fn library_grid(
 
 fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_order: bool) {
     if !entry.uri.is_empty() {
-        let owned_playlist = entry
-            .owned
-            .then_some(entry.playlist_index)
-            .flatten()
-            .and_then(|index| {
-                app.library
-                    .playlists
-                    .get()
-                    .and_then(|list| list.get(index))
-                    .cloned()
-            });
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                super::widgets::context_menu_items(
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            let owned_playlist = entry
+                .owned
+                .then_some(entry.playlist_index)
+                .flatten()
+                .and_then(|index| {
+                    app.library
+                        .playlists
+                        .get()
+                        .and_then(|list| list.get(index))
+                        .cloned()
+                });
+            super::widgets::context_menu_items(
+                ui,
+                app,
+                &entry.uri,
+                &entry.name,
+                owned_playlist.as_ref(),
+            );
+            pin_menu(app, ui, entry.ordering_key());
+            if custom_order
+                && super::widgets::menu_item(
                     ui,
-                    app,
-                    &entry.uri,
-                    &entry.name,
-                    owned_playlist.as_ref(),
-                );
-                pin_menu(app, ui, entry.ordering_key());
-                if custom_order
-                    && super::widgets::menu_item(
-                        ui,
-                        &app.palette,
-                        Some(Icon::Clock),
-                        &gettext(app.locale, "Sort by recently played"),
-                    )
-                {
-                    app.actions.push(Action::SetLibrarySort {
-                        shelf: Filter::Playlists,
-                        sort: LibrarySort::RecentlyPlayed,
-                    });
-                }
-            });
+                    &app.palette,
+                    Some(Icon::Clock),
+                    &gettext(app.locale, "Sort by recently played"),
+                )
+            {
+                app.actions.push(Action::SetLibrarySort {
+                    shelf: Filter::Playlists,
+                    sort: LibrarySort::RecentlyPlayed,
+                });
+            }
+        });
     } else if let Some((folder_id, _, _)) = &entry.folder {
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                ui.set_min_width(super::menus::MENU_WIDTH);
-                ui.set_max_width(super::menus::MENU_WIDTH);
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Pencil),
-                    &gettext(app.locale, "Rename"),
-                ) {
-                    app.actions.push(Action::ShowDialog(Dialog::FolderName {
-                        id: Some(folder_id.clone()),
-                        name: entry.name.clone(),
-                        move_playlist: None,
-                    }));
-                }
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Trash),
-                    &gettext(app.locale, "Delete folder"),
-                ) {
-                    app.actions.push(Action::DeleteFolder(folder_id.clone()));
-                }
-            });
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            ui.set_min_width(super::menus::MENU_WIDTH);
+            ui.set_max_width(super::menus::MENU_WIDTH);
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Pencil),
+                &gettext(app.locale, "Rename"),
+            ) {
+                app.actions.push(Action::ShowDialog(Dialog::FolderName {
+                    id: Some(folder_id.clone()),
+                    name: entry.name.clone(),
+                    move_playlist: None,
+                }));
+            }
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Trash),
+                &gettext(app.locale, "Delete folder"),
+            ) {
+                app.actions.push(Action::DeleteFolder(folder_id.clone()));
+            }
+        });
     } else if entry.liked {
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                // The same width as every other menu; without it the menu
-                // stretches as wide as the window.
-                ui.set_min_width(super::menus::MENU_WIDTH);
-                ui.set_max_width(super::menus::MENU_WIDTH);
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    Some(Icon::Play),
-                    &gettext(app.locale, "Play now"),
-                ) && app.user.is_some()
-                {
-                    app.actions.push(Action::PlayContext {
-                        uri: crate::settings::LIKED_SONGS_KEY.to_string(),
-                        offset_uri: None,
-                        offset_index: None,
-                    });
-                }
-                pin_menu(app, ui, entry.ordering_key());
-            });
+        super::widgets::show_context_menu(response, None, app.palette, |ui| {
+            // The same width as every other menu; without it the menu
+            // stretches as wide as the window.
+            ui.set_min_width(super::menus::MENU_WIDTH);
+            ui.set_max_width(super::menus::MENU_WIDTH);
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Play),
+                &gettext(app.locale, "Play now"),
+            ) && app.user.is_some()
+            {
+                app.actions.push(Action::PlayContext {
+                    uri: crate::settings::LIKED_SONGS_KEY.to_string(),
+                    offset_uri: None,
+                    offset_index: None,
+                });
+            }
+            pin_menu(app, ui, entry.ordering_key());
+        });
     }
 }
 

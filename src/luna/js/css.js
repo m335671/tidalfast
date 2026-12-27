@@ -140,7 +140,7 @@
 	};
 	const isSheetConnected = (sh) => {
 		if (!sh) return false;
-		if (sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
+		if (sh === mainUa || sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet) return true;
 		if (sh.ownerNode) return !!sh.ownerNode.isConnected;
 		if (g.document._adopted?.includes(sh)) return true;
 		return (D.shadowRoots?.() ?? []).some((r) => r._adopted?.includes(sh));
@@ -277,12 +277,12 @@
 		return D.evalCondExpr(q, (tok) => {
 			if (tok.kind === "fn") {
 				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.raw);
-				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? baseVars());
 				return false;
 			}
 			if (tok.kind === "paren") {
 				const sm = /^style\(\s*([\s\S]+?)\s*\)$/i.exec(tok.inner);
-				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? NO_VARS);
+				if (sm) return evalStyleQuery(sm[1], ctx?.vars ?? baseVars());
 				return D.evalFeatureExpr(tok.inner, ctx);
 			}
 			return false;
@@ -309,11 +309,29 @@
 		get type() {
 			return 0;
 		}
+		get name() {
+			return this.conditionText;
+		}
 		get active() {
 			return true;
 		}
 		get cssText() {
-			return `@layer ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
+			return this.conditionText ? `@layer ${this.conditionText} { ${this.cssRules.map((r) => r.cssText).join(" ")} }` : `@layer { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
+		}
+	}
+	class CSSTransparentGroupRule extends CSSGroupingRule {
+		constructor(name, cond, body, sheet, parent) {
+			super(cond, body, sheet, parent);
+			this._name = name;
+		}
+		get type() {
+			return 0;
+		}
+		get active() {
+			return true;
+		}
+		get cssText() {
+			return `@${this._name}${this.conditionText ? ` ${this.conditionText}` : ""} { ${this.cssRules.map((r) => r.cssText).join(" ")} }`;
 		}
 	}
 	class CSSOtherRule extends CSSRule {
@@ -466,7 +484,8 @@
 				if (name === "media") out.push(new CSSMediaRule(cond, body, sheet, parent));
 				else if (name === "supports") out.push(new CSSSupportsRule(cond, body, sheet, parent));
 				else if (name === "container") out.push(new CSSContainerRule(cond, body, sheet, parent));
-				else if (name === "layer" || name === "scope" || name === "document" || name === "-moz-document") out.push(new CSSLayerBlockRule(cond, body, sheet, parent));
+				else if (name === "layer") out.push(new CSSLayerBlockRule(cond, body, sheet, parent));
+				else if (name === "scope" || name === "document" || name === "-moz-document") out.push(new CSSTransparentGroupRule(name, cond, body, sheet, parent));
 				else if (name === "font-face") out.push(new CSSFontFaceRule(body, sheet, parent));
 				else out.push(new CSSOtherRule(name, cond, body, sheet, parent));
 			} else if (prelude) styleRule(prelude, body, sheet, parent, out);
@@ -743,6 +762,19 @@
 		// on (betterFullscreen lays its background at `--z-index-low` and its
 		// words at `--z-index-high` over a backdrop of the gradient).
 		":root { --user-profile-linear-gradient: linear-gradient(160deg, #50a581 1.22%, #2e4958 40.51%, #0c0c0c 79.07%); --z-index-low: 10; --z-index-header: 20; --z-index-sidebar: 50; --z-index-play-queue: 45; --z-index-floating-aside: 70; --z-index-player: 80; --z-index-floating-aside-over-player: 90; --z-index-play-queue-over-player: 91; --z-index-search-popup: 95; --z-index-modal: 500; --z-index-context-menu: 550; --z-index-drag-layer: 600; --z-index-notifications: 700; --z-index-overlay: 900; --z-index-high-backdrop: 950; --z-index-high: 1000; }\n";
+	let mainUa = null;
+	const mainUaSheet = () => {
+		if (!mainUa) {
+			mainUa = new CSSStyleSheet();
+			mainUa.replaceSync(
+				":where([popover]:not(:popover-open)) { display: none; }\n" +
+					":where(dialog:not([open])) { display: none; }\n" +
+					":where([popover]:popover-open) { position: fixed; }\n" +
+					":where(dialog:modal) { position: fixed; }\n",
+			);
+		}
+		return mainUa;
+	};
 	let tidal = null;
 	const tidalSheet = () => {
 		if (!tidal) {
@@ -890,7 +922,7 @@
 	// (`getComputedStyle` asks once per element of a page walk).
 	let indexAt = [];
 	const POSITIONAL = new Set(["nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "first-child", "last-child", "only-child", "first-of-type", "last-of-type", "only-of-type", "empty"]);
-	const readsHover = (c) => c.pseudos.some((p) => p.name === "hover" || [...(p.list ?? []), ...(p.nth?.of ?? [])].some((x) => x.steps.some((st) => readsHover(st.c))));
+	const readsPseudo = (c, name) => c.pseudos.some((p) => p.name === name || [...(p.list ?? []), ...(p.nth?.of ?? [])].some((x) => x.steps.some((st) => readsPseudo(st.c, name))));
 	const hoverOwn = (c) => ({ ...c, pseudos: [], pe: false, scope: false });
 	const hoverKey = (c) => [c.tag, c.ids, c.classes, c.attrs];
 	const hoverSubjectObjs = new Map();
@@ -916,12 +948,46 @@
 	const PSEUDO_KINDS = new Set(["before", "after", "track", "thumb", "selection", "scrollbar", "scrollbar-track", "scrollbar-thumb", "scrollbar-thumb-hover"]);
 	const sheetSize = (sh) => (sh._szVer === sh._ver ? sh._sz : ((sh._szVer = sh._ver), (sh._sz = (sh._src ?? "").length || sh.cssRules.reduce((n, r) => n + (r.cssText?.length ?? 0), 0))));
 	let tidalHoverItems = null;
+	let tidalActiveItems = null;
+	const buildTidalStateItems = (pseudoName, pairs) => {
+		const out = [];
+		for (const [state, how] of pairs)
+			for (const name of Object.keys(CASCADE?.states?.[state] ?? {})) {
+				const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
+				if (!m) continue;
+				const q = (v) => JSON.stringify(v);
+				const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
+				let list;
+				try {
+					list = D.sel.parse(how === "self" ? `${sel}:${pseudoName}` : `:${pseudoName} ${sel}`);
+				} catch (_) {
+					continue;
+				}
+				for (const s of list) {
+					const c = hoverOwn(s.steps[0].c);
+					const subject = how === "down" ? hoverSubject(s.steps.at(-1).c) : null;
+					const key = JSON.stringify([hoverKey(c), how, subject && hoverKey(subject), false]);
+					out.push([key, { c, how, subject, sib: false, tidalOnly: true }]);
+				}
+			}
+		return out;
+	};
 	const compileSheet = (sh, tree, own, pluginOnly, sizeKey, themeDefault = false) => {
 		const cache = (sh._cache ??= new Map());
 		const prev = cache.get(tree);
 		if (prev && prev.ver === (sh._ver ?? 1) && prev.own === own && prev.pluginOnly === pluginOnly && prev.themeDefault === themeDefault && (!prev.hasMedia || prev.sizeKey === sizeKey)) return prev;
 		let hasMedia = false;
 		const rules = [];
+		const layerOps = [];
+		let anonLayerIdx = 0;
+		const normalizeLayerName = (raw) => {
+			const parts = String(raw ?? "")
+				.trim()
+				.split(".")
+				.map((s) => s.trim());
+			if (!parts.length || parts.some((s) => !s || /\s/.test(s))) return null;
+			return parts.join(".");
+		};
 		const fonts = [];
 		const keyframes = [];
 		const initials = [];
@@ -932,6 +998,7 @@
 		const ownTests = new Map();
 		const varNames = new Set();
 		const hoverItems = new Map();
+		const activeItems = new Map();
 		const sibItems = new Map();
 		const hasItems = new Map();
 		const hasSigs = [];
@@ -939,6 +1006,7 @@
 		let hover = false;
 		let active = false;
 		let hoverHas = false;
+		let activeHas = false;
 		let userSelect = false;
 		let styleAttr = false;
 		let styleSiblings = false;
@@ -963,15 +1031,32 @@
 			}
 			for (const p of c.pseudos) if ((p.name === "is" || p.name === "where") && p.list?.length === 1) ownReads(p.list[0].steps.at(-1).c);
 		};
-		const hoverAt = (c, how, subject, sib, found) => {
-			if (c.pseudos.some((p) => p.name === "hover")) {
+		const pseudoAt = (c, name, items, how, subject, sib, found) => {
+			if (c.pseudos.some((p) => p.name === name)) {
 				const h = { c: hoverOwn(c), how, subject: how === "down" || how === "side" || how === "next" ? subject : null, sib: how === "whole" && sib };
 				const key = JSON.stringify([hoverKey(h.c), h.how, h.subject && hoverKey(h.subject), h.sib]);
-				if (!hoverItems.has(key)) hoverItems.set(key, h);
+				if (!items.has(key)) items.set(key, h);
 				found.n++;
 			}
 			for (const p of c.pseudos)
-				for (const x of p.list ?? []) x.steps.forEach((st, j) => hoverAt(st.c, how === "self" && j === x.steps.length - 1 ? "self" : "whole", null, sib, found));
+				for (const x of p.list ?? []) x.steps.forEach((st, j) => pseudoAt(st.c, name, items, how === "self" && j === x.steps.length - 1 ? "self" : "whole", null, sib, found));
+		};
+		const collectPseudo = (r, list, name, items) => {
+			let has = r._sel.includes(":has(");
+			const sib = /[+~]/.test(r._sel);
+			for (const sel of list) {
+				const found = { n: 0 };
+				const last = sel.steps.length - 1;
+				const subject = hoverSubject(sel.steps[last].c);
+				sel.steps.forEach((st, i) => {
+					const next = sel.steps[i + 1]?.comb;
+					const further = sel.steps.slice(i + 2).some((s) => s.comb === "+" || s.comb === "~");
+					const how = i === last ? "self" : next === "+" && !further ? "next" : next === "+" || next === "~" ? "side" : "down";
+					pseudoAt(st.c, name, items, how, subject, sib, found);
+				});
+				if (!found.n && sel.steps.some((st) => readsPseudo(st.c, name))) has = true;
+			}
+			return has;
 		};
 		const siblingSubjectsOf = (steps, outer) => {
 			for (let k = 0; k < steps.length; k++) {
@@ -988,28 +1073,18 @@
 				for (const p of c.pseudos) for (const x of [...(p.list ?? []), ...(p.nth?.of ?? [])]) siblingSubjectsOf(x.steps, bare(c));
 			}
 		};
-		const walk = (listRules, containers = null) => {
+		const walk = (listRules, containers = null, layerPath = null) => {
 			for (const r of listRules) {
 				if (r instanceof CSSStyleRule) {
 					const list = r.selectors;
 					if (!list) continue;
-					if (r._sel.includes(":active")) active = true;
+					if (r._sel.includes(":active")) {
+						active = true;
+						if (collectPseudo(r, list, "active", activeItems)) activeHas = true;
+					}
 					if (r._sel.includes(":hover")) {
 						hover = true;
-						if (r._sel.includes(":has(")) hoverHas = true;
-						const sib = /[+~]/.test(r._sel);
-						for (const sel of list) {
-							const found = { n: 0 };
-							const last = sel.steps.length - 1;
-							const subject = hoverSubject(sel.steps[last].c);
-							sel.steps.forEach((st, i) => {
-								const next = sel.steps[i + 1]?.comb;
-								const further = sel.steps.slice(i + 2).some((s) => s.comb === "+" || s.comb === "~");
-								const how = i === last ? "self" : next === "+" && !further ? "next" : next === "+" || next === "~" ? "side" : "down";
-								hoverAt(st.c, how, subject, sib, found);
-							});
-							if (!found.n && sel.steps.some((st) => readsHover(st.c))) hoverHas = true;
-						}
+						if (collectPseudo(r, list, "hover", hoverItems)) hoverHas = true;
 					}
 					const readsStyle = /\[\s*style\b/i.test(r._sel);
 					if (readsStyle) styleAttr = true;
@@ -1026,6 +1101,7 @@
 					if (!decls.length) continue;
 					for (const d of decls) readsVars(String(d.value));
 					if (!userSelect && decls.some((d) => /^(-webkit-)?user-select$/.test(d.name))) userSelect = true;
+					const hasRevertLayer = decls.some((d) => /^\s*revert-layer\s*$/i.test(String(d.value)));
 					if (r._sel.includes(":has(")) {
 						hasSigs.push(r._sel);
 						for (const sel of list)
@@ -1041,21 +1117,22 @@
 								}
 					}
 					const baseSig = (r._ruleSig ??= `${r._sel}\0${r._decl.cssText}`);
+					const layerSuffix = layerPath ?? "";
 					for (let si = 0; si < list.length; si++) {
 						const sel = list[si];
-						const sig = `${baseSig}\0${si}`;
+						const sig = `${baseSig}\0${si}\0${layerSuffix}`;
 						const last = sel.steps.at(-1).c;
 						let steps = sel.steps;
 						if (last.peName === "slotted" || last.peName === "part") {
 							if (last.peName === "slotted" && !tree) continue;
 							const at = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined, slotted: undefined, parts: undefined } }];
-							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts, containers };
+							const entry = { steps: at, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, slotted: last.slotted, parts: last.parts, containers, layerPath, hasRevertLayer };
 							author = true;
 							rules.push({ sig, kind: last.peName, targetKey: null, entry });
 							continue;
 						}
 						if (tree && last.pseudos.some((p) => p.name === "host" || p.name === "host-context")) {
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, containers };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly: false, own: false, tree, containers, layerPath, hasRevertLayer };
 							author = true;
 							rules.push({ sig, kind: "host", targetKey: null, entry });
 							continue;
@@ -1063,7 +1140,7 @@
 						if (last.pe) {
 							if (!last.peName || !PSEUDO_KINDS.has(last.peName)) continue;
 							steps = [...steps.slice(0, -1), { ...steps.at(-1), c: { ...last, pe: false, peName: undefined } }];
-							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers };
+							const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, tree, containers, layerPath, hasRevertLayer };
 							const pkey = keyOf(last);
 							const targetKey = [last.peName, pkey];
 							rules.push({ sig, kind: "pseudo", targetKey, scope: pkey ? null : scopeOf(steps, last), entry });
@@ -1072,19 +1149,39 @@
 						}
 						const usesVar = decls.some((d) => String(d.value).includes("var("));
 						if (!own && decls.some((d) => d.name.startsWith("--"))) authorVars = true;
-						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, themeDefault, usesVar, tree, containers };
+						const entry = { steps, spec: sel.spec, localOrder: localOrder++, decls, pluginOnly, own, themeDefault, usesVar, tree, containers, layerPath, hasRevertLayer };
 						if (!own) author = true;
 						ownReads(steps.at(-1).c);
 						const tkey = keyOf(last);
 						rules.push({ sig, kind: "reg", targetKey: tkey, scope: tkey ? null : scopeOf(steps, last), entry });
 					}
+				} else if (r instanceof CSSLayerBlockRule) {
+					const rawName = r.conditionText.trim();
+					if (rawName.includes(",")) continue;
+					let nextLayer;
+					if (!rawName) {
+						const seg = `\0a${sh._id}_${anonLayerIdx++}`;
+						nextLayer = layerPath ? `${layerPath}.${seg}` : seg;
+					} else {
+						const clean = normalizeLayerName(rawName);
+						if (!clean) continue;
+						nextLayer = layerPath ? `${layerPath}.${clean}` : clean;
+					}
+					layerOps.push(nextLayer);
+					walk(r.cssRules, containers, nextLayer);
 				} else if (r instanceof CSSContainerRule) {
 					hasMedia = true;
 					const nextContainers = containers ? [...containers, { name: r.containerName, query: r.containerQuery }] : [{ name: r.containerName, query: r.containerQuery }];
-					walk(r.cssRules, nextContainers);
+					walk(r.cssRules, nextContainers, layerPath);
 				} else if (r instanceof CSSGroupingRule) {
 					if (r instanceof CSSMediaRule) hasMedia = true;
-					if (r.active) walk(r.cssRules, containers);
+					if (r.active) walk(r.cssRules, containers, layerPath);
+				} else if (r instanceof CSSOtherRule && r.name === "layer" && r._body === null) {
+					for (const part of String(r._prelude ?? "").split(",")) {
+						const clean = normalizeLayerName(part);
+						if (!clean) continue;
+						layerOps.push(layerPath ? `${layerPath}.${clean}` : clean);
+					}
 				} else if (r instanceof CSSFontFaceRule) {
 					const fam = r._decl.getPropertyValue("font-family").replace(/^["']|["']$/g, "").trim();
 					const src = r._decl.getPropertyValue("src");
@@ -1117,6 +1214,10 @@
 			ownReads(h.c);
 			if (h.subject) ownReads(h.subject);
 		}
+		for (const h of activeItems.values()) {
+			ownReads(h.c);
+			if (h.subject) ownReads(h.subject);
+		}
 		for (const x of sibItems.values()) ownReads(x.steps[0].c);
 		const out = {
 			ver: sh._ver ?? 1,
@@ -1127,6 +1228,7 @@
 			sizeKey,
 			localOrder,
 			rules,
+			layerOps,
 			fonts,
 			keyframes,
 			initials,
@@ -1137,11 +1239,13 @@
 			ownTests,
 			varNames,
 			hoverItems,
+			activeItems,
 			sibItems,
 			hasItems,
 			hover,
 			active,
 			hoverHas,
+			activeHas,
 			userSelect,
 			styleAttr,
 			styleSiblings,
@@ -1167,7 +1271,7 @@
 		// app page's.
 		const themed = !L.page && els.some((el) => el.hasAttribute?.("data-luna-theme"));
 		const hasAuthor = !L.page && (els.length > 0 || (g.document.adoptedStyleSheets?.length ?? 0) > 0);
-		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
+		const sheets = [...(L.page ? [userAgentSheet].filter(Boolean) : [mainUaSheet(), tidalSheet(), looksSheet()]), ...(hasAuthor ? [tidalAuthorSheet()] : []), ...(themed ? [themedTidalSheet()] : []), ...els.map(sheetOf), ...(g.document.adoptedStyleSheets ?? [])];
 		// The sheets of each shadow tree in the document, whose rules match
 		// in that tree alone (and its host, slotted nodes and parts).
 		const treeOfSheet = new Map();
@@ -1205,7 +1309,9 @@
 		let hover = false;
 		let active = false;
 		let hoverHas = false;
+		let activeHas = false;
 		const hoverReach = new Map();
+		const activeReach = new Map();
 		let userSelect = false;
 		let styleAttr = false;
 		let structural = false;
@@ -1247,6 +1353,17 @@
 			if (!a) m.set(k, (a = []));
 			a.push(r);
 		};
+		const UNLAYERED_RANK = 0x3fffffff;
+		const layerRoot = new Map();
+		const registerLayer = (path) => {
+			let cur = layerRoot;
+			for (const seg of path.split(".")) {
+				if (!seg) return;
+				let next = cur.get(seg);
+				if (!next) cur.set(seg, (next = new Map()));
+				cur = next;
+			}
+		};
 		const compiledList = [];
 		let skipped = 0;
 		for (const sh of sheets) {
@@ -1254,8 +1371,8 @@
 			if (sh._media && !D.evalMedia(sh._media)) continue;
 			const pluginOnly = sh === looks;
 			const tree = treeOfSheet.get(sh) ?? null;
-			const own = sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
-			if (sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
+			const own = sh === mainUa || sh === tidal || sh === tidalAuthor || sh === themedTidal || sh === looks || sh === userAgentSheet;
+			if (sh !== mainUa && sh !== tidal && sh !== tidalAuthor && sh !== themedTidal && sh !== looks) {
 				const sz = sheetSize(sh);
 				if (bytes + sz > MAX_CSS_BYTES) {
 					skipped++;
@@ -1266,10 +1383,29 @@
 			const themeDefault = sh === themedTidal;
 			const cs = compileSheet(sh, tree, own, pluginOnly, size, themeDefault);
 			compiledList.push({ sh, cs, tree, own, pluginOnly });
+			for (const path of cs.layerOps) registerLayer(path);
+		}
+		const layerRanks = new Map();
+		if (layerRoot.size) {
+			let nextRank = 0;
+			const assignRanks = (map, prefix) => {
+				for (const [seg, children] of map) {
+					const full = prefix ? `${prefix}.${seg}` : seg;
+					if (children.size) assignRanks(children, full);
+					layerRanks.set(full, nextRank++);
+				}
+			};
+			assignRanks(layerRoot, "");
+		}
+		const hasLayers = layerRanks.size > 0;
+		const layerSig = hasLayers ? [...layerRanks.entries()].map(([k, v]) => `${k}=${v}`).join("\0") : "";
+		for (const { sh, cs } of compiledList) {
+			const isUa = sh === userAgentSheet || sh === mainUa;
 			const baseOrder = order;
 			order += cs.localOrder;
 			for (const item of cs.rules) {
-				const e = { ...item.entry, order: baseOrder + item.entry.localOrder };
+				const layerRank = item.entry.layerPath !== null ? (layerRanks.get(item.entry.layerPath) ?? UNLAYERED_RANK) : isUa ? -1 : UNLAYERED_RANK;
+				const e = { ...item.entry, order: baseOrder + item.entry.localOrder, layerRank };
 				if (item.kind === "reg") {
 					const k = item.targetKey;
 					if (!k) any.push(e);
@@ -1300,6 +1436,7 @@
 				for (const [tk, tv] of tm) tests.set(tk, tv);
 			}
 			for (const [k, h] of cs.hoverItems) if (!hoverReach.has(k)) hoverReach.set(k, h);
+			for (const [k, h] of cs.activeItems) if (!activeReach.has(k)) activeReach.set(k, h);
 			for (const [k, it] of cs.hasItems) {
 				if (!hasSeen.has(k)) {
 					hasSeen.add(k);
@@ -1319,6 +1456,7 @@
 			if (cs.hover) hover = true;
 			if (cs.active) active = true;
 			if (cs.hoverHas) hoverHas = true;
+			if (cs.activeHas) activeHas = true;
 			if (cs.userSelect) userSelect = true;
 			if (cs.styleAttr) styleAttr = true;
 			if (cs.styleSiblings) styleSiblings = true;
@@ -1329,36 +1467,24 @@
 			if (cs.authorVars) authorVars = true;
 		}
 		if (author && !L.page) {
-			if (!tidalHoverItems) {
-				tidalHoverItems = [];
-				for (const [state, how] of [
-					["hover", "self"],
-					["^hover", "down"],
-				])
-					for (const name of Object.keys(CASCADE?.states?.[state] ?? {})) {
-						const m = /^([a-z][a-z0-9-]*)(?:\.(.+)|(_[A-Za-z0-9]+_)\*|@(.+)|#(.+))?$/.exec(name);
-						if (!m) continue;
-						const q = (v) => JSON.stringify(v);
-						const sel = m[2] !== undefined ? `${m[1]}[class~=${q(m[2])}]` : m[3] ? `${m[1]}[class*=${q(m[3])}]` : m[4] !== undefined ? `${m[1]}[data-test=${q(m[4])}]` : m[5] !== undefined ? `${m[1]}[id=${q(m[5])}]` : m[1];
-						let list;
-						try {
-							list = D.sel.parse(how === "self" ? `${sel}:hover` : `:hover ${sel}`);
-						} catch (_) {
-							continue;
-						}
-						for (const s of list) {
-							const c = hoverOwn(s.steps[0].c);
-							const subject = how === "down" ? hoverSubject(s.steps.at(-1).c) : null;
-							const key = JSON.stringify([hoverKey(c), how, subject && hoverKey(subject), false]);
-							tidalHoverItems.push([key, { c, how, subject, sib: false }]);
-						}
-					}
-			}
+			tidalHoverItems ??= buildTidalStateItems("hover", [
+				["hover", "self"],
+				["^hover", "down"],
+			]);
 			hover = true;
 			for (const [key, h] of tidalHoverItems) {
 				if (!hoverReach.has(key)) hoverReach.set(key, h);
 				ownReads(h.c);
 				if (h.subject) ownReads(h.subject);
+			}
+			if (CASCADE?.states?.active) {
+				tidalActiveItems ??= buildTidalStateItems("active", [["active", "self"]]);
+				active = true;
+				for (const [key, h] of tidalActiveItems) {
+					if (!activeReach.has(key)) activeReach.set(key, h);
+					ownReads(h.c);
+					if (h.subject) ownReads(h.subject);
+				}
 			}
 		}
 		if (skipped && !warnedCss) L.callOp("log", { plugin: null, level: "warn", msg: `${skipped} style sheet(s) left out: plugin and theme CSS is capped at ${MAX_CSS_BYTES >> 20} MB` });
@@ -1366,7 +1492,7 @@
 		const regSig = registered.size || initials.size ? `${[...registered].sort().join("\0")}\u0001${[...initials].map(([k, v]) => `${k}=${v}`).sort().join("\0")}` : "";
 		const pseudoSig = compiledList.filter((s) => s.cs.pseudoSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.pseudoSig}`).join("\u0003");
 		const hasSig = compiledList.filter((s) => s.cs.hasSig).map((s) => `${s.sh._id}:${treeIdOf(s.tree)}:${s.cs.hasSig}`).join("\u0003");
-		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, active: active || (author && !L.page && !!CASCADE?.states?.active), authorVars, regSig, pseudoSig, hasSig, sheets: compiledList };
+		index = { shadow: treeOfSheet.size > 0 || parts.length > 0, hostRules, slotted, parts, byId, byClass, byTag, byAttr, any, root, fonts, keyframes, initials, hover, hoverHas, hoverReach: [...hoverReach.values()], hoverSubjects: [...new Map([...hoverReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], active, activeHas, activeReach: [...activeReach.values()], activeSubjects: [...new Map([...activeReach.values()].map((h) => [JSON.stringify(hoverKey(h.c)), h.c])).values()], styleAttr, structural, siblingSubjects: [...siblingSubjects.values()].sort((a, b) => b.deep - a.deep), hasSiblings, empty, hasSteps, hasWhole, hasStyleSteps, styleSiblings, attrNames, ownAttrs, ownIds, ownTests: new Map([...ownTests].map(([k, m]) => [k, [...m.values()]])), varNames, bytes, size: order, pseudo, userSelect, tidalRules: author && !L.page, authorVars, regSig, pseudoSig, hasSig, hasLayers, layerSig, sheets: compiledList };
 		return index;
 	};
 	// `@keyframes` body -> [[offset 0..1, Map name -> value]], sorted.
@@ -1396,12 +1522,16 @@
 	// -3em` on the album's list panel, which TIDAL 2.46.0 ignores).
 	const invalidDecl = (name, value) => /^padding(-(top|right|bottom|left))?$/.test(name) && /(^|\s)-(\d|\.\d)/.test(String(value)) && !/var\(|calc\(|min\(|max\(|clamp\(/i.test(String(value));
 	const usesHover = () => !!buildIndex().hover;
-	// What a change of the hovered element can restyle: nothing (null),
-	// anything ("all"), or what is in and after the elements whose state
-	// changed and one of these compounds matches.
+	// What a change of the hovered or pressed element can restyle: nothing
+	// (null), anything ("all"), or what is in and after the elements whose
+	// state changed and one of these compounds matches.
 	const hoverReach = () => {
 		const ix = buildIndex();
 		return !ix.hover ? null : ix.hoverHas ? "all" : ix.hoverSubjects;
+	};
+	const activeReach = () => {
+		const ix = buildIndex();
+		return !ix.active ? null : ix.activeHas ? "all" : ix.activeSubjects;
 	};
 	// Where a rule is indexed, by the compound its selector ends in (the
 	// element it styles): its id, else its first class, else the tag, else
@@ -1485,7 +1615,7 @@
 			if (kinds.size >= 20000) kinds.clear();
 			// Counted for the tests that check what makes a kind.
 			D.kindsMade = (D.kindsMade ?? 0) + 1;
-			kind = { cands: null, has: null, sib: undefined, hover: null };
+			kind = { cands: null, has: null, sib: undefined, hover: null, active: null };
 			kinds.set(key, kind);
 		}
 		return kind;
@@ -1507,10 +1637,14 @@
 		return kind.sib;
 	};
 
-	// The `:hover` compounds (`hoverReach` entries) those allow.
+	// The `:hover` / `:active` compounds (`hoverReach` / `activeReach` entries) those allow.
 	const kindHover = (ix, el) => {
 		const kind = kindOf(ix, el);
 		return (kind.hover ??= ix.hoverReach.filter((h) => D.sel.ownTest(el, h.c)));
+	};
+	const kindActive = (ix, el) => {
+		const kind = kindOf(ix, el);
+		return (kind.active ??= ix.activeReach.filter((h) => D.sel.ownTest(el, h.c)));
 	};
 
 	// ---------------------------------------------------------------- cascade
@@ -1526,6 +1660,7 @@
 	let memoStyleGen = -1;
 	let memoStructGen = -1;
 	let memoHoverGen = -1;
+	let memoActiveGen = -1;
 	// What the `:has(...)` compounds answered for an element (see `up` in
 	// cascade) when its cascade or the last change inside it was matched:
 	// what every cascade kept in its subtree was matched under. Forgotten
@@ -1553,52 +1688,78 @@
 		for (const c of n.childNodes ?? []) forgetSubtree(c, into);
 		if (n._shadow) for (const c of n._shadow.childNodes) forgetSubtree(c, into);
 	};
-	// The elements whose `:hover` state changed (each one a `:hover`
-	// compound matches): what each compound's change reaches (`hoverReach`
-	// in the index) is forgotten, and every other element keeps its cascade.
-	// A row's `[role="row"]:hover .btn` forgot the whole row before, each
-	// cell and what is in it matched again for the one button.
-	const forgetHover = (ix, changed) => {
+	// The elements whose `:hover` or `:active` state changed (each one a
+	// matching compound matches): what each compound's change reaches is
+	// forgotten, and every other element keeps its cascade. A `tidalOnly`
+	// rule (from `CASCADE.states`, with no author rule for that state) can
+	// only alter an element that already has an author declaration or an
+	// inherited style from its parent, so unstyled host elements skip
+	// invalidation altogether. Returns true iff at least one cached element
+	// was forgotten.
+	const canSkipTidal = (el) => {
+		const cur = memo.get(el);
+		return cur !== undefined && !(cur && cur._author) && !!el._cc && !el._cc.parent && !el._cc.inh;
+	};
+	const forgetState = (ix, changed, kindFn) => {
 		const down = new Map();
 		const side = new Map();
 		const next = new Map();
-		const into = (m, x, s) => {
+		let forgot = false;
+		const forgetOne = (el, tidalOnly) => {
+			if (tidalOnly && canSkipTidal(el)) return;
+			if (!memo.has(el) && !pmemo.has(el) && !el._cc) return;
+			noteHostForget(el);
+			memo.delete(el);
+			pmemo.delete(el);
+			forgot = true;
+		};
+		const into = (m, x, s, tidalOnly) => {
 			let a = m.get(x);
-			if (!a) m.set(x, (a = new Set()));
-			a.add(s);
+			if (!a) m.set(x, (a = new Map()));
+			const prev = a.get(s);
+			if (prev === undefined || (prev && !tidalOnly)) a.set(s, !!tidalOnly);
 		};
 		for (const x of changed) {
 			if (!(x instanceof g.Element)) continue;
-			for (const h of kindHover(ix, x)) {
-				if (h.how === "self") {
-					memo.delete(x);
-					pmemo.delete(x);
-				} else if (h.how === "down") into(down, x, h.subject);
-				else if (h.how === "side") into(side, x, h.subject);
-				else if (h.how === "next") into(next, x, h.subject);
+			for (const h of kindFn(ix, x)) {
+				if (h.how === "self") forgetOne(x, !!h.tidalOnly);
+				else if (h.how === "down") into(down, x, h.subject, !!h.tidalOnly);
+				else if (h.how === "side") into(side, x, h.subject, !!h.tidalOnly);
+				else if (h.how === "next") into(next, x, h.subject, !!h.tidalOnly);
 				else {
 					forgetSubtree(x);
 					if (h.sib) for (let n = x.nextSibling; n; n = n.nextSibling) forgetSubtree(n);
+					forgot = true;
 				}
 			}
 		}
 		const forgetIn = (n, subjects) => {
-			for (const s of subjects)
+			let matched = false;
+			let tidalOnly = true;
+			for (const [s, t] of subjects) {
 				if (D.sel.ownTest(n, s)) {
-					memo.delete(n);
-					pmemo.delete(n);
-					break;
+					matched = true;
+					if (!t) {
+						tidalOnly = false;
+						break;
+					}
 				}
+			}
+			if (matched) forgetOne(n, tidalOnly);
 			for (const c of n.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			if (n._shadow) for (const c of n._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
 		};
 		for (const [x, subjects] of down) {
 			// One inside another that asks the same: done there.
 			let covered = false;
 			for (let y = x.parentElement; y && !covered; y = y.parentElement) {
 				const above = down.get(y);
-				if (above && [...subjects].every((s) => above.has(s))) covered = true;
+				if (above && [...subjects].every(([s, t]) => above.has(s) && (!above.get(s) || t))) covered = true;
 			}
-			if (!covered) for (const c of x.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			if (!covered) {
+				for (const c of x.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+				if (x._shadow) for (const c of x._shadow.childNodes) if (c instanceof g.Element) forgetIn(c, subjects);
+			}
 		}
 		for (const [x, subjects] of side) for (let n = x.nextSibling; n; n = n.nextSibling) if (n instanceof g.Element) forgetIn(n, subjects);
 		for (const [x, subjects] of next)
@@ -1607,8 +1768,24 @@
 					forgetIn(n, subjects);
 					break;
 				}
+		return forgot;
 	};
-	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat"];
+	const forgetHover = (ix, changed) => forgetState(ix, changed, kindHover);
+	const forgetActive = (ix, changed) => forgetState(ix, changed, kindActive);
+	// Eagerly forget affected elements for a hover/active transition while the
+	// cascade cache is warm: returns `true` when at least one element was
+	// forgotten, `false` when nothing could change (skipping any overlay build),
+	// or `null` when the cache is not yet warm and the change should be queued.
+	const tryForgetState = (which, changed) => {
+		const ix = buildIndex();
+		if (!memoIx || memoIx !== ix || memoGen !== D.domGen() || memoHoverGen !== D.hoverGen() || memoActiveGen !== D.activeGen()) return null;
+		return forgetState(ix, changed, which === "active" ? kindActive : kindHover);
+	};
+	const syncStateGen = (which) => {
+		if (which === "active") memoActiveGen = D.activeGen();
+		else memoHoverGen = D.hoverGen();
+	};
+	const BG_LONG = ["background-color", "background-image", "background-position", "background-size", "background-repeat", "background-attachment"];
 	const RADIUS_LONG = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
 	const TRANS_LONG = ["transition-property", "transition-duration", "transition-delay", "transition-timing-function", "transition-behavior"];
 	const OUTLINE_LONG = ["outline-width", "outline-style", "outline-color"];
@@ -1636,6 +1813,43 @@
 	// Writes a declaration so the map's order is the cascade's: a property
 	// written again moves to the end (a Map keeps a key's first place), and
 	// shorthands reset their longhands, as in CSS.
+	const LONGHANDS_OF = {
+		animation: ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"],
+		transition: TRANS_LONG,
+		background: BG_LONG,
+		border: BORDER_LONG,
+		outline: OUTLINE_LONG,
+		"border-radius": RADIUS_LONG,
+		margin: ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+		padding: ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+		"border-top": ["border-top-width", "border-top-style", "border-top-color"],
+		"border-right": ["border-right-width", "border-right-style", "border-right-color"],
+		"border-bottom": ["border-bottom-width", "border-bottom-style", "border-bottom-color"],
+		"border-left": ["border-left-width", "border-left-style", "border-left-color"],
+		"border-width": ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+		"border-style": ["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+		"border-color": ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+	};
+	const isRevertLayer = (v) => /^\s*revert-layer\s*$/i.test(String(v));
+	const applyRevertLayer = (dst, prev, name, keepForHost) => {
+		if (name === "all") {
+			for (const k of [...dst.keys()]) if (!k.startsWith("--") && k !== "direction" && k !== "unicode-bidi") dst.delete(k);
+			if (prev) for (const [k, v] of prev) if (!k.startsWith("--") && k !== "direction" && k !== "unicode-bidi") dst.set(k, v);
+			return;
+		}
+		const keys = LONGHANDS_OF[name] ? [name, ...LONGHANDS_OF[name]] : [name];
+		let restored = false;
+		for (const k of keys) dst.delete(k);
+		if (prev) {
+			for (const k of keys) {
+				if (prev.has(k)) {
+					dst.set(k, prev.get(k));
+					restored = true;
+				}
+			}
+		}
+		if (!restored && keepForHost) dst.set(name, "revert-layer");
+	};
 	const put = (m, name, value) => {
 		// `all` takes the place of every property said before it (custom
 		// properties, `direction` and `unicode-bidi` stay).
@@ -2200,10 +2414,11 @@
 		return true;
 	};
 	const cascade = (ix, el) => {
-		// The hovered element left the document: what lost `:hover` with it
-		// is handed over with the hover changes (below).
+		// A hovered or pressed element left the document: what lost `:hover` /
+		// `:active` with it is handed over with the state changes (below).
 		D.loseHover(ix.hover && !ix.hoverHas ? ix.hoverSubjects : null);
-		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
+		D.loseActive(ix.active && !ix.activeHas ? ix.activeSubjects : null);
+		const mustReset = !memoIx || memoGen !== D.domGen() || (memoStructGen !== D.structGen() && (ix.hasSiblings || memoIx.hasSiblings)) || (memoIx !== ix && (memoIx.regSig !== ix.regSig || memoIx.layerSig !== ix.layerSig || memoIx.tidalRules !== ix.tidalRules || !invalidateRuleDiff(memoIx, ix)));
 		if (mustReset) {
 			hostForgetSeq++;
 			if (L.stat) L.stat(memoIx !== ix ? "recascade: css" : memoGen !== D.domGen() ? "recascade: dom" : "recascade: structure", Date.now());
@@ -2216,7 +2431,9 @@
 			memoStyleGen = D.styleGen();
 			memoStructGen = D.structGen();
 			memoHoverGen = D.hoverGen();
+			memoActiveGen = D.activeGen();
 			D.takeHoverTops();
+			D.takeActiveTops();
 			D.takeRestyled();
 			D.takeInserted();
 			D.takeDetached();
@@ -2303,6 +2520,12 @@
 			memoHoverGen = D.hoverGen();
 			forgetHover(ix, D.takeHoverTops());
 		}
+		if (memoActiveGen !== D.activeGen()) {
+			// A press started or ended: forget only what the changed `:active`
+			// elements reach.
+			memoActiveGen = D.activeGen();
+			forgetActive(ix, D.takeActiveTops());
+		}
 		if (memo.has(el)) return memo.get(el);
 		const t0 = L.stat ? Date.now() : 0;
 		const out = cascadeNow(ix, el);
@@ -2346,7 +2569,7 @@
 		return fallback;
 	};
 	const rootVarsForContainer = () => {
-		const out = new Map(NO_VARS);
+		const out = new Map(baseVars());
 		const root = g.document?.documentElement;
 		if (root?._cc?.myVars) for (const [k, v] of root._cc.myVars) out.set(k, v);
 		if (root?._style?._m) for (const [k, d] of root._style._m) if (k.startsWith("--")) out.set(k, d.value);
@@ -2407,36 +2630,86 @@
 		if (ix.shadow) {
 			const reach = reachingRules(ix, el, tree);
 			if (reach) {
-				const out = shadowCascade(matched, reach, inline);
+				const out = shadowCascade(matched, reach, inline, ix.hasLayers);
 				out._author = true;
 				if (el._hostKey !== undefined && !out.has("margin") && !(out.has("margin-top") && out.has("margin-right") && out.has("margin-bottom") && out.has("margin-left"))) out._partialMargin = true;
 				return out;
 			}
 		}
 		if (!matched.length && !inline?.size) return null;
-		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
-		const tidalOwn = ix.tidalRules ? tidalRulesOf(el) : null;
-		for (const r of matched)
-			for (const d of r.decls) {
-				if (tidalOwn !== null && !r.own) {
-					const lost = loses(tidalOwn, d, r.spec);
-					if (lost) {
-						const dst = lost.imp ? imp : normal;
-						if (lost.sides) {
-							for (const [k, v] of lost.sides) put(dst, k, v);
-							if (lost.partial) dst._partialMargin = true;
-						} else if (lost.put) put(dst, lost.name, lost.value);
-						continue;
-					}
+		let tidalOwn;
+		const isHost = el._hostKey !== undefined;
+		const trackRevert = ix.hasLayers && (matched.some((r) => r.hasRevertLayer) || (inline && [...inline.values()].some((d) => isRevertLayer(d.value))));
+		const applyDecl = (dst, prev, r, d, keepForHost) => {
+			if (ix.tidalRules && !r.own) {
+				tidalOwn ??= tidalRulesOf(el);
+				const lost = loses(tidalOwn, d, r.spec);
+				if (lost) {
+					const ld = lost.imp ? imp : normal;
+					if (lost.sides) {
+						for (const [k, v] of lost.sides) put(ld, k, v);
+						if (lost.partial) ld._partialMargin = true;
+					} else if (lost.put) put(ld, lost.name, lost.value);
+					return;
 				}
-				if (d.name === "margin") (d.important ? imp : normal)._partialMargin = false;
-				put(d.important ? imp : normal, d.name, d.value);
 			}
-		if (inline) for (const [k, d] of inline) {
-			if (k === "margin") (d.important ? imp : normal)._partialMargin = false;
-			put(d.important ? imp : normal, k, d.value);
+			if (trackRevert && isRevertLayer(d.value)) {
+				applyRevertLayer(dst, prev, d.name, keepForHost);
+				return;
+			}
+			if (d.name === "margin") dst._partialMargin = false;
+			put(dst, d.name, d.value);
+		};
+		if (!ix.hasLayers) {
+			matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			for (const r of matched)
+				for (const d of r.decls) applyDecl(d.important ? imp : normal, null, r, d, isHost && !d.important);
+		} else {
+			// CSS Cascade 5: normal declarations sort by ascending layer rank;
+			// `!important` declarations invert layer priority (earlier layers win).
+			matched.sort((a, b) => a.layerRank - b.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			let curRank = null;
+			let prevNormal = null;
+			let impRules = null;
+			for (const r of matched) {
+				if (trackRevert && r.layerRank !== curRank) {
+					prevNormal = new Map(normal);
+					curRank = r.layerRank;
+				}
+				let hasImp = false;
+				for (const d of r.decls) {
+					if (d.important) hasImp = true;
+					else applyDecl(normal, prevNormal, r, d, isHost);
+				}
+				if (hasImp) (impRules ??= []).push(r);
+			}
+			if (impRules) {
+				impRules.sort((a, b) => b.layerRank - a.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+				let curImpRank = null;
+				let prevImp = null;
+				for (const r of impRules) {
+					if (trackRevert && r.layerRank !== curImpRank) {
+						prevImp = new Map(imp);
+						curImpRank = r.layerRank;
+					}
+					for (const d of r.decls) if (d.important) applyDecl(imp, prevImp, r, d, false);
+				}
+			}
+		}
+		if (inline) {
+			const prevInlineNormal = trackRevert ? new Map(normal) : null;
+			const prevInlineImp = trackRevert ? new Map(imp) : null;
+			for (const [k, d] of inline) {
+				const dst = d.important ? imp : normal;
+				if (trackRevert && isRevertLayer(d.value)) {
+					applyRevertLayer(dst, d.important ? prevInlineImp : prevInlineNormal, k, isHost && !d.important);
+					continue;
+				}
+				if (k === "margin") dst._partialMargin = false;
+				put(dst, k, d.value);
+			}
 		}
 		if (imp._partialMargin !== undefined) normal._partialMargin = imp._partialMargin;
 		for (const [k, v] of imp) put(normal, k, v);
@@ -2488,14 +2761,17 @@
 		}
 		return out;
 	};
-	const shadowCascade = (matched, { inner, outer }, inline) => {
+	const shadowCascade = (matched, { inner, outer }, inline, hasLayers = false) => {
 		const all = [...inner.map((r) => [r, 0]), ...matched.map((r) => [r, 1]), ...outer];
-		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
+		if (inline?.size) all.push([{ spec: [1e9, 0, 0], order: 0, layerRank: 0x40000000, isInline: true, decls: [...inline].map(([name, d]) => ({ name, value: d.value, important: d.important })) }, 1]);
 		const bySpec = (a, b) => D.sel.cmpSpec(a[0].spec, b[0].spec) || a[0].order - b[0].order;
 		const normal = new Map();
 		const imp = new Map();
-		for (const [r] of [...all].sort((a, b) => a[1] - b[1] || bySpec(a, b))) for (const d of r.decls) if (!d.important) put(normal, d.name, d.value);
-		for (const [r] of [...all].sort((a, b) => b[1] - a[1] || bySpec(a, b))) for (const d of r.decls) if (d.important) put(imp, d.name, d.value);
+		for (const [r] of [...all].sort((a, b) => a[1] - b[1] || (hasLayers ? (a[0].layerRank ?? 0x3fffffff) - (b[0].layerRank ?? 0x3fffffff) : 0) || bySpec(a, b)))
+			for (const d of r.decls) if (!d.important) put(normal, d.name, d.value);
+		const impRank = (r) => (r.isInline ? -2 : (r.layerRank ?? 0x3fffffff));
+		for (const [r] of [...all].sort((a, b) => b[1] - a[1] || (hasLayers ? impRank(b[0]) - impRank(a[0]) : 0) || bySpec(a, b)))
+			for (const d of r.decls) if (d.important) put(imp, d.name, d.value);
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
@@ -2505,27 +2781,116 @@
 	// The winning declarations of an element's `::before`/`::after` (no
 	// inline style: that is the element's own).
 	const pseudoCascade = (px, el) => {
-		const tree = buildIndex().shadow ? D.treeOf(el) : null;
+		const ix = buildIndex();
+		const tree = ix.shadow ? D.treeOf(el) : null;
 		const matched = candidates(px, el).filter((r) => r.tree === tree && (!r.containers || matchesContainers(el, r.containers)) && D.sel.matchSteps(el, r.steps, null, true));
 		if (!matched.length) return null;
-		matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
 		const normal = new Map();
 		const imp = new Map();
-		for (const r of matched) for (const d of r.decls) put(d.important ? imp : normal, d.name, d.value);
+		if (!ix.hasLayers) {
+			matched.sort((a, b) => D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			for (const r of matched) for (const d of r.decls) put(d.important ? imp : normal, d.name, d.value);
+		} else {
+			const trackRevert = matched.some((r) => r.hasRevertLayer);
+			matched.sort((a, b) => a.layerRank - b.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+			let curRank = null;
+			let prevNormal = null;
+			let impRules = null;
+			for (const r of matched) {
+				if (trackRevert && r.layerRank !== curRank) {
+					prevNormal = new Map(normal);
+					curRank = r.layerRank;
+				}
+				let hasImp = false;
+				for (const d of r.decls) {
+					if (d.important) hasImp = true;
+					else if (trackRevert && isRevertLayer(d.value)) applyRevertLayer(normal, prevNormal, d.name, false);
+					else put(normal, d.name, d.value);
+				}
+				if (hasImp) (impRules ??= []).push(r);
+			}
+			if (impRules) {
+				impRules.sort((a, b) => b.layerRank - a.layerRank || D.sel.cmpSpec(a.spec, b.spec) || a.order - b.order);
+				let curImpRank = null;
+				let prevImp = null;
+				for (const r of impRules) {
+					if (trackRevert && r.layerRank !== curImpRank) {
+						prevImp = new Map(imp);
+						curImpRank = r.layerRank;
+					}
+					for (const d of r.decls) {
+						if (!d.important) continue;
+						if (trackRevert && isRevertLayer(d.value)) applyRevertLayer(imp, prevImp, d.name, false);
+						else put(imp, d.name, d.value);
+					}
+				}
+			}
+		}
 		for (const [k, v] of imp) put(normal, k, v);
 		return normal;
 	};
-	// Resolve var(--x, fallback) against `vars` (Map of unresolved values).
+	const ENV_VARS = {
+		"safe-area-inset-top": "0px",
+		"safe-area-inset-right": "0px",
+		"safe-area-inset-bottom": "0px",
+		"safe-area-inset-left": "0px",
+		"keyboard-inset-top": "0px",
+		"keyboard-inset-right": "0px",
+		"keyboard-inset-bottom": "0px",
+		"keyboard-inset-left": "0px",
+		"keyboard-inset-width": "0px",
+		"keyboard-inset-height": "0px",
+	};
+	const resolveEnv = (value, vars, depth = 0) => {
+		if (typeof value !== "string" || depth > 16 || !/env\s*\(/i.test(value)) return value;
+		let out = "";
+		let i = 0;
+		const re = /env\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(value);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(value[m.index - 1])) {
+				out += value.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += value.slice(i, m.index);
+			const [inner, end] = readUntil(value, re.lastIndex, ")");
+			if (end >= value.length) {
+				out += value.slice(m.index);
+				i = value.length;
+				break;
+			}
+			const comma = readUntil(inner, 0, ",")[1];
+			const name = inner.slice(0, comma).trim().toLowerCase();
+			const fb = comma < inner.length ? inner.slice(comma + 1).trim() : null;
+			if (Object.prototype.hasOwnProperty.call(ENV_VARS, name)) {
+				out += ENV_VARS[name];
+			} else if (fb !== null && fb !== "") {
+				out += resolveVars(fb, vars, depth + 1);
+			} else if (name === "titlebar-area-width") {
+				out += "100%";
+			} else {
+				out += "0px";
+			}
+			i = end + 1;
+		}
+		return out + value.slice(i);
+	};
+	// Resolve var(--x, fallback) and env(name, fallback) against `vars`.
 	// Unknown variables without a fallback stay as written, for the UI's theme.
 	const resolveVars = (value, vars, depth = 0) => {
-		if (!value.includes("var(") || depth > 16) return value;
+		if (typeof value !== "string" || depth > 16) return value;
+		let cur = /env\s*\(/i.test(value) ? resolveEnv(value, vars, depth) : value;
+		if (!cur.includes("var(")) return cur;
 		let out = "";
 		let i = 0;
 		for (;;) {
-			const at = value.indexOf("var(", i);
+			const at = cur.indexOf("var(", i);
 			if (at < 0) break;
-			out += value.slice(i, at);
-			const [inner, end] = readUntil(value, at + 4, ")");
+			out += cur.slice(i, at);
+			const [inner, end] = readUntil(cur, at + 4, ")");
 			const comma = readUntil(inner, 0, ",")[1];
 			const name = inner.slice(0, comma).trim();
 			const fb = comma < inner.length ? inner.slice(comma + 1).trim() : null;
@@ -2535,7 +2900,8 @@
 			else out += `var(${name})`;
 			i = end + 1;
 		}
-		return out + value.slice(i);
+		const res = out + cur.slice(i);
+		return /env\s*\(/i.test(res) ? resolveEnv(res, vars, depth + 1) : res;
 	};
 	D.resolveVars = resolveVars;
 	// The variables a `@keyframes` body names (kept with the parsed frames).
@@ -2587,7 +2953,7 @@
 	// the playing playlist's name the other names' colour, not the accent).
 	const UNSET_INHERITED = { "font-size": "14px", "font-weight": "500", "line-height": "20px", color: "inherit" };
 	const UNSET_INITIAL = { "background-color": "transparent", "background-image": "none", "border-radius": "0px", "box-shadow": "none" };
-	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "overflow-y", "list-style-type", "scrollbar-width", "scrollbar-color", "clip-path", "border-image", "mask-image", "box-sizing", "mix-blend-mode"]);
+	const STYLE_FIELDS = new Set(["display", "visibility", "color", "background-color", "background-image", "background-clip", "background-blend-mode", "background-attachment", "font-family", "font-size", "font-weight", "font-style", "text-decoration", "padding", "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "column-gap", "row-gap", "padding-top", "padding-left", "padding-right", "padding-bottom", "border", "border-radius", "opacity", "width", "height", "gap", "flex-direction", "align-items", "align-self", "justify-items", "justify-content", "cursor", "transform", "transform-origin", "filter", "position", "top", "right", "bottom", "left", "z-index", "box-shadow", "min-width", "max-width", "min-height", "max-height", "text-align", "line-height", "overflow", "overflow-x", "outline", "outline-offset", "border-color", "letter-spacing", "text-transform", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "flex", "flex-grow", "flex-shrink", "flex-basis", "flex-wrap", "order", "pointer-events", "background-position", "background-size", "background-repeat", "image-rendering", "text-shadow", "text-overflow", "object-fit", "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "overflow-y", "list-style-type", "scrollbar-width", "scrollbar-color", "clip-path", "border-image", "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-composite", "box-sizing", "mix-blend-mode"]);
 	const ANIM_LONG = ["animation-name", "animation-duration", "animation-delay", "animation-iteration-count", "animation-direction", "animation-timing-function", "animation-play-state", "animation-fill-mode"];
 	const seconds = (t) => (/ms$/i.test(t) ? parseFloat(t) / 1000 : parseFloat(t));
 	// A timing function as one word for the lists below: lower case, no spaces
@@ -2705,7 +3071,7 @@
 	// Chromium's initial values (its default font is Times New Roman, 16px),
 	// for `all: initial`; `color` is CanvasText of the element's scheme.
 	const ALL_INITIAL = { display: "inline", "font-family": "Times New Roman", "font-size": "16px", "font-weight": "400", "font-style": "normal", "line-height": "normal", "letter-spacing": "normal", "text-align": "start", "text-transform": "none", "white-space": "normal", cursor: "auto", visibility: "visible" };
-	const INHERITED = new Set(["color", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type", "scrollbar-color"]);
+	const INHERITED = new Set(["color", "color-scheme", "-webkit-text-fill-color", "font-family", "font-size", "font-weight", "font-style", "visibility", "line-height", "text-align", "cursor", "letter-spacing", "text-transform", "text-shadow", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "white-space", "direction", "list-style-type", "scrollbar-color"]);
 	const isImage = (v) => /(?:^|[\s,])(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient|url|(?:-webkit-)?image-set|cross-fade)\(/i.test(String(v));
 	const BG_WORDS = /^(top|bottom|left|right|center|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|cover|contain|auto|none|border-box|padding-box|content-box|text|\/)$/i;
 	const BG_REPEAT = /^(repeat-x|repeat-y|repeat|space|round|no-repeat)$/i;
@@ -2755,15 +3121,17 @@
 	// CSS Backgrounds 3 shorthand decomposition (single- and multi-layer).
 	const parseBackground = (raw) => {
 		const layers = splitTop(String(raw ?? ""));
-		if (!layers.length) return { color: "transparent", image: "none", position: "0% 0%", size: "auto", repeat: "repeat" };
+		if (!layers.length) return { color: "transparent", image: "none", position: "0% 0%", size: "auto", repeat: "repeat", attachment: "scroll" };
 		const images = [],
 			positions = [],
 			sizes = [],
-			repeats = [];
+			repeats = [],
+			attachments = [];
 		let color = "transparent";
 		for (let li = 0; li < layers.length; li++) {
 			const toks = bgTokens(layers[li]);
 			let img = "none";
+			let attach = "scroll";
 			const pos = [],
 				size = [],
 				rep = [];
@@ -2786,7 +3154,9 @@
 					img = "none";
 				} else if (BG_REPEAT.test(tok)) {
 					rep.push(tok.toLowerCase());
-				} else if (BG_ATTACH.test(tok) || BG_BOX.test(tok)) {
+				} else if (BG_ATTACH.test(tok)) {
+					attach = tok.toLowerCase();
+				} else if (BG_BOX.test(tok)) {
 					// Consumed by shorthand; not part of image/color/position.
 				} else if (BG_POS_WORD.test(tok) || BG_LEN.test(tok)) {
 					pos.push(tok);
@@ -2798,6 +3168,7 @@
 			positions.push(pos.length ? pos.join(" ") : "0% 0%");
 			sizes.push(size.length ? size.join(" ") : "auto");
 			repeats.push(rep.length ? rep.join(" ") : "repeat");
+			attachments.push(attach);
 		}
 		return {
 			color,
@@ -2805,6 +3176,7 @@
 			position: positions.join(", "),
 			size: sizes.join(", "),
 			repeat: repeats.join(", "),
+			attachment: attachments.join(", "),
 		};
 	};
 	const bgColor = (v) => parseBackground(v).color;
@@ -2878,7 +3250,68 @@
 	const BOX_SIDES = ["top", "right", "bottom", "left"];
 	const BORDER_SIDE_COLOR_RE = /^border-(top|right|bottom|left)(-color)?$/;
 	const BORDER_SIDE_WIDTH_RE = /^border-(top|right|bottom|left)(-width)?$/;
-	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") ? raw : resolveVars(raw, vars));
+	const fastResolve = (raw, vars) => (typeof raw === "string" && !raw.includes("var(") && !/env\s*\(/i.test(raw) ? raw : resolveVars(raw, vars));
+	const effectiveColorScheme = (cs) => {
+		const raw = String(cs ?? "").trim().toLowerCase();
+		if (raw && raw !== "normal") {
+			const toks = raw.split(/\s+/).filter((t) => t && t !== "only");
+			const hasLight = toks.includes("light");
+			const hasDark = toks.includes("dark");
+			if (hasLight && !hasDark) return "light";
+			if (hasDark && !hasLight) return "dark";
+		}
+		return D.colorScheme === "light" ? "light" : "dark";
+	};
+	const resolveColorSchemeDecl = (decls, vars, parentCs) => {
+		const raw = decls?.get("color-scheme");
+		if (raw === undefined) return parentCs;
+		const v = fastResolve(raw, vars).trim();
+		if (!v || /^inherit$/i.test(v)) return parentCs;
+		if (/^(initial|unset|revert|revert-layer)$/i.test(v)) return "normal";
+		return v;
+	};
+	const splitTopRaw = (s) => {
+		const out = [];
+		let i = 0;
+		while (i <= s.length) {
+			const [p, j] = readUntil(s, i, ",");
+			out.push(p.trim());
+			i = j + 1;
+		}
+		return out;
+	};
+	const resolveLightDark = (value, scheme, depth = 0) => {
+		if (typeof value !== "string" || depth > 12 || !/light-dark\s*\(/i.test(value)) return value;
+		let out = "";
+		let i = 0;
+		const re = /light-dark\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(value);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(value[m.index - 1])) {
+				out += value.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += value.slice(i, m.index);
+			const [inner, end] = readUntil(value, re.lastIndex, ")");
+			if (end >= value.length) {
+				out += value.slice(m.index);
+				i = value.length;
+				break;
+			}
+			const parts = splitTopRaw(inner);
+			if (parts.length !== 2 || !parts[0] || !parts[1]) {
+				out += value.slice(m.index, end + 1);
+			} else {
+				const chosen = scheme === "light" ? parts[0] : parts[1];
+				out += resolveLightDark(chosen, scheme, depth + 1);
+			}
+			i = end + 1;
+		}
+		return out + value.slice(i);
+	};
 	const hasKeyPrefix = (map, prefix) => {
 		for (const k of map.keys()) if (k.startsWith(prefix)) return true;
 		return false;
@@ -2898,7 +3331,7 @@
 		if (cur) out.push(cur);
 		return out;
 	};
-	const isCssColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|var\()/i.test(w) || (/^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w));
+	const isCssColour = (w) => /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color|light-dark|var\()/i.test(w) || (/^[a-z]+$/i.test(w) && !/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset|thin|medium|thick)$/i.test(w));
 	const cssWidthOf = (v) => {
 		let w = null;
 		let none = false;
@@ -2918,8 +3351,10 @@
 	const cssLineStyle = (v) => /(^|\s)(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	const cssOutlineStyle = (v) => /(^|\s)(none|hidden|auto|solid|dashed|dotted|double|groove|ridge|inset|outset)(\s|$)/i.test(v);
 	// Winning declarations -> the overlay's Style (only what the renderer knows).
-	const toStyle = (decls, vars, parentStyle) => {
+	const toStyle = (decls, vars, parentStyle, schemeOverride) => {
 		const st = {};
+		const scheme = schemeOverride ?? effectiveColorScheme(resolveColorSchemeDecl(decls, vars, parentStyle?.["color-scheme"]));
+		const resolveVal = (raw) => resolveLightDark(fastResolve(raw, vars), scheme);
 		const set = (k, v) => {
 			v = String(v).trim();
 			if (!v || /^(initial|unset|revert|revert-layer)$/i.test(v)) return;
@@ -2939,7 +3374,7 @@
 		let textFill;
 		for (const [name, raw] of decls) {
 			if (name.startsWith("--")) continue;
-			const v = fastResolve(raw, vars);
+			const v = resolveVal(raw);
 			if (name === "all") {
 				// `all: initial` (a shadow tree's `:host` reset): the inherited
 				// properties start again from their initial values, as do the
@@ -2988,6 +3423,7 @@
 						st["background-position"] = "0% 0%";
 						st["background-size"] = "auto";
 						st["background-repeat"] = "repeat";
+						st["background-attachment"] = "scroll";
 					}
 				}
 				continue;
@@ -3019,6 +3455,7 @@
 					st["background-position"] = "0% 0%";
 					st["background-size"] = "auto";
 					st["background-repeat"] = "repeat";
+					st["background-attachment"] = "scroll";
 				} else if (/^(inherit|revert|revert-layer)$/i.test(t)) {
 					for (const k of BG_LONG) {
 						delete st[k];
@@ -3031,6 +3468,7 @@
 					st["background-position"] = bg.position;
 					st["background-size"] = bg.size;
 					st["background-repeat"] = bg.repeat;
+					st["background-attachment"] = bg.attachment;
 				}
 			} else if (name === "font") {
 				// The shorthand: `inherit`, or [style] [weight] size[/line] family.
@@ -3068,9 +3506,13 @@
 			} else if (name === "text-decoration-line") set("text-decoration", v);
 			else if (name === "-webkit-filter") set("filter", v);
 			else if (name === "-webkit-clip-path") set("clip-path", v);
-			// Chromium reads `-webkit-mask-image`, `mask`, and `-webkit-mask`
-			// shorthands into `mask-image`.
+			// Chromium reads `-webkit-mask-*`, `mask`, and `-webkit-mask`
+			// shorthands into the unprefixed `mask-*` fields.
 			else if (name === "-webkit-mask-image") set("mask-image", v);
+			else if (name === "-webkit-mask-size") set("mask-size", v);
+			else if (name === "-webkit-mask-position") set("mask-position", v);
+			else if (name === "-webkit-mask-repeat") set("mask-repeat", v);
+			else if (name === "-webkit-mask-composite") set("mask-composite", v);
 			else if (name === "mask" || name === "-webkit-mask") {
 				const imgs = splitTop(v)
 					.map((layer) => {
@@ -3129,7 +3571,7 @@
 			const [t, r = t, b = t, l = r] = (st.margin ?? "0").trim().split(/\s+/);
 			const takeSide = (k, pos, cur, sideIdx) => {
 				if (pos < 0 || pos < short) return cur;
-				const v = fastResolve(decls.get(k), vars).trim();
+				const v = resolveVal(decls.get(k)).trim();
 				if (!v || /^(initial|unset|revert|revert-layer)$/i.test(v)) return cur;
 				if (/^inherit$/i.test(v)) {
 					if (parentStyle?.[k] !== undefined) return parentStyle[k];
@@ -3160,7 +3602,7 @@
 			}
 			const getO = (k) => {
 				if (!decls.has(k)) return "";
-				const rv = fastResolve(decls.get(k), vars).trim();
+				const rv = resolveVal(decls.get(k)).trim();
 				return !rv || undefinedVar(rv) ? "" : rv;
 			};
 			const rawShort = st.outline !== undefined && decls.has("outline") ? getO("outline") : "";
@@ -3198,7 +3640,7 @@
 			}
 		}
 		if (decls.has("border-style")) {
-			const get = (k) => (decls.has(k) ? fastResolve(decls.get(k), vars).trim() : "");
+			const get = (k) => (decls.has(k) ? resolveVal(decls.get(k)).trim() : "");
 			const style = get("border-style");
 			if (style && iBorderStylePos > iBorderPos && !undefinedVar(style)) {
 				// One to four sides' styles, top right bottom left.
@@ -3253,9 +3695,9 @@
 			const words = cssWords(st.border);
 			const hasColor = words.some(isCssColour);
 			const anchor = Math.max(iBorder, iStyle);
-			const rawColor = iColor > anchor ? fastResolve(decls.get("border-color"), vars).trim() : "";
+			const rawColor = iColor > anchor ? resolveVal(decls.get("border-color")).trim() : "";
 			const overColor = rawColor && !undefinedVar(rawColor) ? (cssWords(rawColor)[0] ?? "") : "";
-			const rawWidth = iWidth > anchor ? fastResolve(decls.get("border-width"), vars).trim() : "";
+			const rawWidth = iWidth > anchor ? resolveVal(decls.get("border-width")).trim() : "";
 			const overWidth = rawWidth && !undefinedVar(rawWidth) ? (cssWidthOf(cssWords(rawWidth)[0] ?? "") ?? "") : "";
 			if (overColor || overWidth || !hasColor) {
 				const styleWord = words.find((w) => /^(solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(w)) ?? "solid";
@@ -3287,7 +3729,7 @@
 			// In the order they were written, the later winning.
 			for (const [k, raw] of decls) {
 				if (k === "border-color") {
-					const v = fastResolve(raw, vars).trim();
+					const v = resolveVal(raw).trim();
 					if (v && !undefinedVar(v)) {
 						const [ct, cr = ct, cb = ct, cl = cr] = cssWords(v);
 						if (ct) four.splice(0, 4, ct, cr, cb, cl);
@@ -3296,7 +3738,7 @@
 				}
 				const m = BORDER_SIDE_COLOR_RE.exec(k);
 				if (!m) continue;
-				const v = fastResolve(raw, vars).trim();
+				const v = resolveVal(raw).trim();
 				const i = BOX_SIDES.indexOf(m[1]);
 				if (m[2]) four[i] = v;
 				else {
@@ -3327,11 +3769,11 @@
 			noBox &&
 			BOX_SIDES.find((s) => {
 				if (!decls.has(`border-${s}`) || sidePos(`border-${s}`) < borderAnchor) return false;
-				const v = fastResolve(decls.get(`border-${s}`), vars);
+				const v = resolveVal(decls.get(`border-${s}`));
 				return cssLined(v) && cssWidthOf(v) !== "0px";
 			});
 		if (lineSide) {
-			const v = fastResolve(decls.get(`border-${lineSide}`), vars).trim();
+			const v = resolveVal(decls.get(`border-${lineSide}`)).trim();
 			const colour = String(st["border-color"]).split(/\s+(?![^(]*\))/)[BOX_SIDES.indexOf(lineSide)];
 			st.border = `${cssWidthOf(v) ?? "3px"} solid ${colour}`;
 		}
@@ -3348,7 +3790,7 @@
 		if (hasBw) {
 			const four = Array(4).fill(lineSide ? "0px" : (cssWidthOf(st.border) ?? "3px"));
 			for (const [k, raw] of decls) {
-				const v = fastResolve(raw, vars);
+				const v = resolveVal(raw);
 				if (k === "border") four.fill(lineSide ? "0px" : (cssWidthOf(v) ?? "3px"));
 				else if (k === "border-width") {
 					const p = v.trim().split(/\s+/);
@@ -3385,7 +3827,7 @@
 			let any = st["border-radius"] !== undefined;
 			for (let i = 0; i < 4; i++) {
 				if (pos[i] < 0 || pos[i] < short) continue;
-				const resolved = fastResolve(decls.get(RADIUS_LONG[i]), vars).trim();
+				const resolved = resolveVal(decls.get(RADIUS_LONG[i])).trim();
 				if (!resolved || undefinedVar(resolved)) continue;
 				if (/^(initial|unset|revert|revert-layer)$/i.test(resolved)) {
 					four[i] = "0px";
@@ -3422,13 +3864,13 @@
 		if (parts.length) st.transform = [...parts, st.transform && !/^none$/i.test(st.transform) ? st.transform : ""].join(" ").trim();
 		if (hasKeyPrefix(decls, "transition")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, fastResolve(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("transition")) m.set(k, resolveVal(raw));
 			const t = transition(m);
 			if (t) st.transition = t;
 		}
 		if (hasKeyPrefix(decls, "animation")) {
 			const m = new Map();
-			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, fastResolve(raw, vars));
+			for (const [k, raw] of decls) if (k.startsWith("animation")) m.set(k, resolveVal(raw));
 			const a = animation(m);
 			if (a) st.animation = a;
 		}
@@ -3502,7 +3944,7 @@
 			const decls = pseudoCascade(px, el);
 			if (!decls) continue;
 			if (kind === "selection") {
-				const st = toStyle(decls, el._cc?.myVars ?? NO_VARS, null);
+				const st = toStyle(decls, el._cc?.myVars ?? baseVars(), null);
 				if (st) (o ??= {}).selection = st;
 				continue;
 			}
@@ -3512,10 +3954,11 @@
 			// where TIDAL makes none (the artist header, the shortcut tiles'
 			// `::after`) a rule without `content` draws no box, as in Chromium.
 			if (!hasContent(decls) && tidalMakesNone(el, kind)) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			// The words and/or image URL it draws (`content: "Tabs"`,
@@ -3551,10 +3994,11 @@
 			if (!px.size) continue;
 			const decls = pseudoCascade(px, el);
 			if (!decls) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -3611,10 +4055,11 @@
 			if (!px.size) continue;
 			const decls = pseudoCascade(px, el);
 			if (!decls || !hasContent(decls)) continue;
-			let vars = el._cc?.myVars ?? NO_VARS;
+			const fallbackVars = el._cc?.myVars ?? baseVars();
+			let vars = fallbackVars;
 			for (const [k, v] of decls)
 				if (k.startsWith("--")) {
-					if (vars === (el._cc?.myVars ?? NO_VARS)) vars = new Map(vars);
+					if (vars === fallbackVars) vars = new Map(vars);
 					vars.set(k, v);
 				}
 			const pseudoParent = el._cc?.st ? { ...(el._cc.inh ?? {}), ...el._cc.st } : (el._cc?.inh ?? null);
@@ -3641,7 +4086,7 @@
 	// rules read it): Lunallena's and Giorgeous' `#main { max-height:
 	// calc(100svh - var(--os-title-bar-height)) }` keeps the page box
 	// above the window's foot.
-	const TIDAL_VARS = [
+	const TIDAL_COMMON_VARS = [
 		["--os-title-bar-height", "30px"],
 		["--wave-border-radius--none", "0"],
 		["--wave-border-radius--extra-small", "4px"],
@@ -3664,6 +4109,12 @@
 		["--market-core-radius-modals", "var(--market-core-radius-200)"],
 		["--market-core-fill-black-color", "#000000"],
 		["--market-core-fill-white-color", "#ffffff"],
+		["--market-core-type-regular-weight", "400"],
+		["--market-core-type-medium-weight", "500"],
+		["--market-core-type-semibold-weight", "600"],
+		["--market-core-type-bold-weight", "700"],
+	];
+	const TIDAL_DARK_VARS = [
 		["--market-core-fill-10-color", "#ffffff0d"],
 		["--market-core-fill-20-color", "#ffffff1a"],
 		["--market-core-fill-30-color", "#ffffff26"],
@@ -3677,12 +4128,27 @@
 		["--market-core-text-30-color", "#ffffff4d"],
 		["--market-core-teal-text-color", "#16d8a7"],
 		["--market-core-yellow-text-color", "#ffbf00"],
-		["--market-core-type-regular-weight", "400"],
-		["--market-core-type-medium-weight", "500"],
-		["--market-core-type-semibold-weight", "600"],
-		["--market-core-type-bold-weight", "700"],
 	];
-	const NO_VARS = new Map(TIDAL_VARS);
+	const TIDAL_LIGHT_VARS = [
+		["--market-core-fill-10-color", "#0000000d"],
+		["--market-core-fill-20-color", "#0000001a"],
+		["--market-core-fill-30-color", "#00000026"],
+		["--market-core-surface-10-color", "#ffffff"],
+		["--market-core-surface-20-color", "#f4f4f6"],
+		["--market-core-surface-30-color", "#e8e8ec"],
+		["--market-core-divider-10-dark-mode-color", "#0000000d"],
+		["--market-core-divider-20-dark-mode-color", "#00000014"],
+		["--market-core-divider-10-light-mode-color", "#0000000d"],
+		["--market-core-divider-20-light-mode-color", "#00000014"],
+		["--market-core-text-10-color", "#141414"],
+		["--market-core-text-20-color", "#14141499"],
+		["--market-core-text-30-color", "#14141459"],
+		["--market-core-teal-text-color", "#0d9f7b"],
+		["--market-core-yellow-text-color", "#b8860b"],
+	];
+	const NO_VARS_DARK = new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS]);
+	const NO_VARS_LIGHT = new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS]);
+	const baseVars = () => (D.colorScheme === "light" ? NO_VARS_LIGHT : NO_VARS_DARK);
 	let rootMemo = null;
 	// Same declarations, variables and inherited style as last time: the
 	// same result, and the same objects, so the children's cache holds too.
@@ -3693,7 +4159,8 @@
 	// is said here for the painter, which colours words by their element's
 	// own style. Where TIDAL colours the element itself (or a stand-in's
 	// `revert` keeps TIDAL's look), what is inside inherits that, not a
-	// theme's colour from further out. A name with no fact says neither.
+	// theme's colour from further out. Anchors absent from `tidal_cascade.js`
+	// default to standard CSS inheritance for `INKS`.
 	// An icon's parts are left as they are: the painter colours a glyph by
 	// its own and its `svg`'s `fill`, then `color`.
 	const inSvg = (el) => {
@@ -3704,7 +4171,12 @@
 		if (st?.[prop] !== undefined) return 0;
 		if (decls && /^\s*revert(-layer)?\s*$/i.test(String(decls.get(prop) ?? ""))) return -1;
 		const f = rules?.get(prop);
-		if (!f) return 0;
+		if (!f) {
+			if (el._hostKey !== undefined && !el._hostKey.startsWith("theme-roles")) {
+				return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
+			}
+			return 0;
+		}
 		if (f.none || f.inherit) return parentStyle?.[prop] !== undefined && !inSvg(el) ? 1 : 0;
 		return -1;
 	};
@@ -3724,7 +4196,7 @@
 		}
 		const parentOwn = needsOwn ? (D.flatParent(el)?._cc?.st ?? null) : null;
 		const cc = el._cc;
-		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.parentOwn === parentOwn && cc.cls === el._attrs?.get("class")) return cc;
+		if (cc && cc.decls === decls && cc.vars === vars && cc.parent === parentStyle && cc.parentOwn === parentOwn && cc.cls === el._attrs?.get("class") && cc.sysScheme === D.colorScheme) return cc;
 		let myVars = vars;
 		if (decls) {
 			let own = null;
@@ -3735,10 +4207,12 @@
 				}
 			if (own) myVars = own;
 		}
+		const ownCs = resolveColorSchemeDecl(decls, myVars, parentStyle?.["color-scheme"]);
 		const parentForStyle = parentOwn ? { ...(parentStyle ?? {}), ...parentOwn } : parentStyle;
 		const skipHostDefault = el._hostKey !== undefined && decls && decls._author === false;
 		let st = decls && !skipHostDefault ? toStyle(decls, myVars, parentForStyle) : null;
 		let inh = st ? { ...(parentStyle ?? {}), ...pickInherited(st) } : parentStyle;
+		if (ownCs !== undefined && ownCs !== inh?.["color-scheme"]) inh = { ...(inh ?? {}), "color-scheme": ownCs };
 		if (st?.["-webkit-text-fill-color"] === null) {
 			delete st["-webkit-text-fill-color"];
 			if (inh && "-webkit-text-fill-color" in inh) {
@@ -3773,7 +4247,7 @@
 			}
 		}
 		if (cc !== undefined && el._hostKey === undefined) D.bumpInjVer?.(el);
-		return (el._cc = { decls, vars, parent: parentStyle, parentOwn, cls: el._attrs?.get("class"), myVars, st, inh });
+		return (el._cc = { decls, vars, parent: parentStyle, parentOwn, cls: el._attrs?.get("class"), sysScheme: D.colorScheme, myVars, st, inh });
 	};
 	// The last `compute`'s index and what `restyle` keeps up to date in it.
 	let computed = null;
@@ -3796,7 +4270,7 @@
 	const restyle = (els) => {
 		const ix = buildIndex();
 		if (!computed || computed.ix !== ix || ix.styleAttr) return null;
-		if (memoIx !== ix || memoGen !== D.domGen() || memoStructGen !== D.structGen() || memoHoverGen !== D.hoverGen()) return null;
+		if (memoIx !== ix || memoGen !== D.domGen() || memoStructGen !== D.structGen() || memoHoverGen !== D.hoverGen() || memoActiveGen !== D.activeGen() || computed.hoverGen !== D.hoverGen() || computed.activeGen !== D.activeGen()) return null;
 		const { styles, boxes } = computed;
 		const ownPseudo = ix.pseudo.before.size > 0 || ix.pseudo.after.size > 0;
 		const roots = ROOTS();
@@ -3866,6 +4340,7 @@
 			hostForgetSeq === computed.hostForgetSeq &&
 			memoGen === D.domGen() &&
 			memoHoverGen === D.hoverGen() &&
+			memoActiveGen === D.activeGen() &&
 			!L.page
 		) {
 			const injStyles = new Map();
@@ -3916,7 +4391,7 @@
 					else if (c._injCount > 0) walkInj(c, myVars, inh);
 				}
 			};
-			if (html && html._injCount > 0) walkInj(html, NO_VARS, null);
+			if (html && html._injCount > 0) walkInj(html, baseVars(), null);
 			if (sawHostInInj) {
 				hostForgetSeq++;
 			} else {
@@ -3982,6 +4457,8 @@
 				computed.styles = styles;
 				computed.injStyles = injStyles;
 				computed.boxes = injBoxes;
+				computed.hoverGen = D.hoverGen();
+				computed.activeGen = D.activeGen();
 				return { ix, styles, vars: computed.hostVars, page: computed.hostPage, wimpFill: computed.wimpFill, scrollbar: computed.hostScrollbar, fonts: ix.fonts, bytes: ix.bytes, keyframes, hover: ix.hover, active: ix.active, pseudo: computed.hostPseudo, boxes: injBoxes, selectable: computed.hostSelectable, fastInj: true };
 			}
 		}
@@ -4042,7 +4519,7 @@
 			return !!(decls?._author) || childAuthor;
 		};
 		const t1 = L.stat ? Date.now() : 0;
-		if (html) walk(html, NO_VARS, null);
+		if (html) walk(html, baseVars(), null);
 		if (L.stat) L.stat("css: walk", t1);
 		const pseudo = new Map();
 		if (D.hosts && (ix.pseudo.before.size || ix.pseudo.after.size || ix.pseudo.selection.size)) {
@@ -4066,20 +4543,21 @@
 			pseudo.set(el, { ...o, before: { ...(o.before ?? {}), "background-image": "none" } });
 		}
 		const t3 = L.stat ? Date.now() : 0;
+		const rootScheme = effectiveColorScheme(g.document?.documentElement?._cc?.inh?.["color-scheme"]);
 		let vars;
 		const last = rootMemo;
-		let same = last !== null && last.ix === ix && last.src.size === rootVars.size;
+		let same = last !== null && last.ix === ix && last.scheme === rootScheme && last.src.size === rootVars.size;
 		if (same) for (const [k, v] of rootVars) if (last.src.get(k) !== v) { same = false; break; }
 		if (same) vars = last.vars;
 		else {
 			D.rootResolves = (D.rootResolves ?? 0) + 1;
 			vars = {};
-			for (const [k, v] of rootVars) vars[k] = fastResolve(v, rootVars).trim();
+			for (const [k, v] of rootVars) vars[k] = resolveLightDark(fastResolve(v, rootVars), rootScheme).trim();
 			// `@property` initial values, under a key no custom property can
 			// have: the painter's `var()` falls back to them (see
 			// `plugin_slots::css::resolve_vars`).
-			for (const [k, v] of ix.initials) vars[`@property ${k}`] = v;
-			rootMemo = { src: rootVars, vars, keyframes: new Map(), ix };
+			for (const [k, v] of ix.initials) vars[`@property ${k}`] = resolveLightDark(v, rootScheme).trim();
+			rootMemo = { src: rootVars, vars, scheme: rootScheme, keyframes: new Map(), ix };
 		}
 		if (L.stat) L.stat("css: root vars", t3);
 		// The @keyframes the styled elements use, as [offset, style] lists
@@ -4197,7 +4675,7 @@
 			}
 			if (Object.keys(sb).length) scrollbar = sb;
 		}
-		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, rootVars, hostVars: vars, hostPage: page, wimpFill, hostScrollbar: scrollbar, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
+		computed = { ix, styles, hostStyles, injStyles, boxes, hostMutGen: D.hostMutGen(), hostForgetSeq, hoverGen: D.hoverGen(), activeGen: D.activeGen(), rootVars, hostVars: vars, hostPage: page, wimpFill, hostScrollbar: scrollbar, hostKeyframes: { ...keyframes }, hostPseudo: pseudo, hostSelectable: selectable, hostAnimatedEls };
 		animatedEls = nextAnimated;
 		animCheckedAt = D.genSum();
 		L.css._animOn = animatedEls.size > 0;
@@ -4230,14 +4708,23 @@
 	// TIDAL's colour tokens on its root (TIDAL 2.47.0, measured), for
 	// `getComputedStyle` only: the overlay keeps them unresolved, for the
 	// UI's theme.
-	const TIDAL_COLOR_VARS = [
+	const TIDAL_COLOR_VARS_DARK = [
 		["--wave-color-solid-accent-fill", "#3fe"],
 		["--wave-color-solid-contrast-fill", "#fff"],
 		["--wave-color-solid-base-fill", "#000"],
 		["--wave-color-opacity-contrast-fill-thick", "#fff9"],
 		["--wave-color-opacity-contrast-fill-ultra-thick", "#fffc"],
 	];
-	const ROOT_CS = { props: new Map(), vars: new Map([...TIDAL_VARS, ...TIDAL_COLOR_VARS]) };
+	const TIDAL_COLOR_VARS_LIGHT = [
+		["--wave-color-solid-accent-fill", "#008074"],
+		["--wave-color-solid-contrast-fill", "#141414"],
+		["--wave-color-solid-base-fill", "#ffffff"],
+		["--wave-color-opacity-contrast-fill-thick", "#14141499"],
+		["--wave-color-opacity-contrast-fill-ultra-thick", "#141414cc"],
+	];
+	const ROOT_CS_DARK = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_DARK_VARS, ...TIDAL_COLOR_VARS_DARK]) };
+	const ROOT_CS_LIGHT = { props: new Map(), vars: new Map([...TIDAL_COMMON_VARS, ...TIDAL_LIGHT_VARS, ...TIDAL_COLOR_VARS_LIGHT]) };
+	const rootCs = () => (D.colorScheme === "light" ? ROOT_CS_LIGHT : ROOT_CS_DARK);
 	let csTok = null;
 	let csIx = null;
 	let csGens = -1;
@@ -4492,10 +4979,10 @@
 		const m = el._cs;
 		if (m !== undefined && m.tok === tok) return m.res;
 		const p = D.flatParent(el);
-		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : ROOT_CS;
+		const up = p instanceof g.Element ? cascadedOf(ix, tok, p) : rootCs();
 		const d = cascade(ix, el);
 		const look = lookOf(el);
-		if (m !== undefined && m.d === d && m.up === up && m.look === look) {
+		if (m !== undefined && m.d === d && m.up === up && m.look === look && m.scheme === D.colorScheme) {
 			m.tok = tok;
 			return m.res;
 		}
@@ -4511,16 +4998,22 @@
 					if (vars === up.vars) vars = new Map(vars);
 					vars.set(k, v);
 				}
+			if (d.has("color-scheme")) {
+				const rcs = fastResolve(d.get("color-scheme"), vars).trim();
+				if (/^(initial|unset)$/i.test(rcs)) props.set("color-scheme", "normal");
+				else if (rcs && !/^(inherit|revert|revert-layer)$/i.test(rcs)) props.set("color-scheme", rcs);
+			}
+			const scheme = effectiveColorScheme(props.get("color-scheme"));
 			for (const [k, v] of d) {
-				if (k.startsWith("--")) continue;
-				const r = fastResolve(v, vars);
+				if (k.startsWith("--") || k === "color-scheme") continue;
+				const r = resolveLightDark(fastResolve(v, vars), scheme);
 				// `revert` (TIDAL's own value, which Tidalfast draws) keeps
 				// what the element inherits or TIDAL's look gives it.
 				if (r !== "inherit" && !/^\s*revert(-layer)?\s*$/i.test(r)) props.set(k, r);
 			}
 		}
 		const res = { props, vars, base: null, look };
-		el._cs = { tok, d, up, look, res };
+		el._cs = { tok, d, up, look, scheme: D.colorScheme, res };
 		return res;
 	};
 	const cascaded = (el) => {
@@ -4536,7 +5029,7 @@
 		if (!own || !hasKeyPrefix(own, "transition")) return null;
 		const chain = [];
 		for (let n = el; n instanceof g.Element; n = D.flatParent(n)) chain.unshift(n);
-		let vars = NO_VARS;
+		let vars = baseVars();
 		let parent = null;
 		let st = null;
 		for (const n of chain) {
@@ -4550,8 +5043,10 @@
 					}
 				if (mine) vars = mine;
 			}
+			const ownCs = resolveColorSchemeDecl(d, vars, parent?.["color-scheme"]);
 			st = d ? toStyle(d, vars, parent) : null;
 			parent = st ? { ...(parent ?? {}), ...pickInherited(st) } : parent;
+			if (ownCs !== undefined && ownCs !== parent?.["color-scheme"]) parent = { ...(parent ?? {}), "color-scheme": ownCs };
 		}
 		return st;
 	};
@@ -4642,6 +5137,8 @@
 	const tagDisplay = (el) => {
 		const t = el.localName;
 		if (NONE.has(t) || el.hasAttribute?.("hidden")) return "none";
+		if (t === "dialog" && !el.hasAttribute?.("open")) return "none";
+		if (el.hasAttribute?.("popover") && !el._popoverOpen) return "none";
 		if (t === "audio" && !el.hasAttribute?.("controls")) return "none";
 		if (BLOCK.has(t)) return "block";
 		if (TAG_DISPLAY[t] !== undefined) return TAG_DISPLAY[t];
@@ -4659,8 +5156,9 @@
 	// children are that box's items.
 	const displayOf = (el) => {
 		const res = el._cs?.res;
-		// `hidden` on or off changes no rule: the cached answer is for one.
-		const hid = !!el.hasAttribute?.("hidden");
+		// `hidden`, `dialog[open]`, and `[popover]` open state change display
+		// without changing author rules: key the cached answer on all three.
+		const hid = (el.hasAttribute?.("hidden") ? 1 : 0) | (el.localName === "dialog" && !el.hasAttribute?.("open") ? 2 : 0) | (el.hasAttribute?.("popover") && !el._popoverOpen ? 4 : 0);
 		if (res?.display !== undefined && res.hid === hid) return res.display;
 		const props = res?.props;
 		const own = word(props?.get("display")) || tagDisplay(el);
@@ -4954,13 +5452,14 @@
 	const varsForEl = (ix, el) => {
 		const chain = [];
 		for (let p = D.flatParent(el); p instanceof g.Element; p = D.flatParent(p)) chain.unshift(p);
-		let vars = NO_VARS;
+		const bv = baseVars();
+		let vars = bv;
 		for (const p of chain) {
 			const d = cascade(ix, p);
 			if (d)
 				for (const [k, v] of d)
 					if (k.startsWith("--")) {
-						if (vars === NO_VARS) vars = new Map(vars);
+						if (vars === bv) vars = new Map(vars);
 						vars.set(k, v);
 					}
 		}
@@ -5031,5 +5530,5 @@
 	const varsRead = () => index?.varNames ?? null;
 	// Whether a rule looks at siblings, children or position: then a changed
 	// class can change what matches outside the element's own subtree.
-	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, attrMatters, varsRead, rangeParts };
+	L.css = { setUserAgentSheet, panelGlass: PANEL_GLASS, panelBorder: PANEL_BORDER, parse: parseRules, sheetOf, documentSheets, treeSheets, styleElementDirty, sheetAttrChanged, checkAnimReflow, _animOn: false, _animAt: -1, compute, restyle, computedStyle, cascaded, styleNow, splitDecls, usesHover, hoverReach, activeReach, tryForgetState, syncStateGen, attrMatters, varsRead, rangeParts };
 })();

@@ -95,18 +95,38 @@ pub struct AppHost {
     track_end: Mutex<TrackEndTracker>,
 }
 
+fn ended_media_id_kind(uri: &str) -> Option<(&str, &'static str)> {
+    if let Some(id) = uri.strip_prefix("tidal:track:") {
+        Some((id.split(':').next().unwrap_or(id), "track"))
+    } else if let Some(id) = uri.strip_prefix("tidal:video:") {
+        Some((id.split(':').next().unwrap_or(id), "video"))
+    } else {
+        None
+    }
+}
+
 /// Tracks the last playing media item so natural completion (advancing near
-/// duration, stopping near duration, or a plugin-replaced stream finishing)
-/// emits `playbackControls/ENDED`.
+/// duration, stopping near duration, explicit engine `track_ended_seq`, or a
+/// plugin-replaced stream finishing) emits `playbackControls/ENDED`.
 #[derive(Default)]
 struct TrackEndTracker {
     /// `(uri, sequence, id, kind, position_s, duration_s)` of the last active
     /// playing occurrence.
     last_playing: Option<(String, u64, String, &'static str, f64, f64)>,
+    /// Occurrence `(uri, sequence)` whose `playbackControls/ENDED` already fired
+    /// while still reported as current (e.g. awaiting autoplay), preventing
+    /// subsequent frames of the same occurrence from repopulating `last_playing`
+    /// and emitting a duplicate `ENDED` on transition.
+    ended_occurrence: Option<(String, u64)>,
     last_replace_ended: u64,
+    last_track_ended: u64,
 }
 
 impl TrackEndTracker {
+    fn sync_baseline(&mut self, track_ended_seq: u64) {
+        self.last_track_ended = track_ended_seq;
+    }
+
     fn observe(
         &mut self,
         current: Option<(
@@ -119,6 +139,7 @@ impl TrackEndTracker {
             f64,
         )>,
         replace_ended: u64,
+        explicit_ended: (u64, Option<&str>),
         opening_provisional: bool,
     ) -> Option<(String, &'static str)> {
         let mut ended = None;
@@ -130,8 +151,29 @@ impl TrackEndTracker {
                 ended = Some((id.to_string(), kind));
             }
         }
+        if explicit_ended.0 == 0 {
+            self.last_track_ended = 0;
+        } else if explicit_ended.0 != self.last_track_ended {
+            self.last_track_ended = explicit_ended.0;
+            if ended.is_none() {
+                if let Some(uri) = explicit_ended.1
+                    && let Some((id, kind)) = ended_media_id_kind(uri)
+                {
+                    ended = Some((id.to_string(), kind));
+                } else if let Some((_, _, id, kind, _, _)) = &self.last_playing {
+                    ended = Some((id.clone(), *kind));
+                }
+            }
+        }
         match current {
             Some((uri, seq, id, kind, state, pos, dur)) => {
+                if self
+                    .ended_occurrence
+                    .as_ref()
+                    .is_some_and(|(ended_uri, ended_seq)| ended_uri != uri || *ended_seq != seq)
+                {
+                    self.ended_occurrence = None;
+                }
                 if ended.is_none()
                     && !opening_provisional
                     && let Some((prev_uri, prev_seq, prev_id, prev_kind, prev_pos, prev_dur)) =
@@ -149,7 +191,20 @@ impl TrackEndTracker {
                         ended = Some((prev_id.clone(), *prev_kind));
                     }
                 }
-                if state == crate::luna::PlaybackState::Playing && dur > 0.0 {
+                let ended_still_current = ended.as_ref().is_some_and(|(ended_id, ended_kind)| {
+                    ended_id == id
+                        && *ended_kind == kind
+                        && match &self.last_playing {
+                            Some((prev_uri, prev_seq, ..)) => prev_uri == uri && *prev_seq == seq,
+                            None => dur > 0.0 && pos + 3.0 >= dur,
+                        }
+                });
+                if ended_still_current {
+                    self.last_playing = None;
+                    self.ended_occurrence = Some((uri.to_string(), seq));
+                } else if self.ended_occurrence.is_some() {
+                    self.last_playing = None;
+                } else if state == crate::luna::PlaybackState::Playing && dur > 0.0 {
                     self.last_playing =
                         Some((uri.to_string(), seq, id.to_string(), kind, pos, dur));
                 } else if ended.is_some()
@@ -162,6 +217,7 @@ impl TrackEndTracker {
                 }
             }
             None => {
+                self.ended_occurrence = None;
                 if ended.is_none()
                     && let Some((_, _, prev_id, prev_kind, prev_pos, prev_dur)) =
                         self.last_playing.take()
@@ -416,6 +472,13 @@ impl AppHost {
         )
     }
 
+    pub(crate) fn sync_track_ended_baseline(&self, track_ended_seq: u64) {
+        self.track_end
+            .lock()
+            .unwrap_or_else(|l| l.into_inner())
+            .sync_baseline(track_ended_seq);
+    }
+
     pub(crate) fn observe_track_end(
         &self,
         current: Option<(
@@ -428,12 +491,13 @@ impl AppHost {
             f64,
         )>,
         replace_ended: u64,
+        explicit_ended: (u64, Option<&str>),
         opening_provisional: bool,
     ) -> Option<(String, &'static str)> {
         self.track_end
             .lock()
             .unwrap_or_else(|l| l.into_inner())
-            .observe(current, replace_ended, opening_provisional)
+            .observe(current, replace_ended, explicit_ended, opening_provisional)
     }
 
     /// The words the app has for song `id`: `None` while it looks them up,
@@ -1828,6 +1892,42 @@ fn stream_info(answer: &Value) -> Value {
 /// Why a plugin's call to openapi as the account is refused.
 const OPEN_API_REFUSED: &str = "TIDAL's streams stay behind the save-audio permission, and plugins use TIDAL's API with GET, POST, PATCH, PUT and DELETE only";
 
+/// Returns true if `path` contains literal or percent-encoded `..` traversal
+/// (including mixed-case `%2e%2e`, `.%2e`, `%2e.`, or double-encoded `%252e%252e`).
+fn has_dotdot_path(path: &str) -> bool {
+    let cleaned: std::borrow::Cow<'_, str> =
+        if path.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+            std::borrow::Cow::Owned(
+                path.chars()
+                    .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+    if cleaned.contains("..") {
+        return true;
+    }
+    let decoded = percent_encoding::percent_decode_str(&cleaned).decode_utf8_lossy();
+    decoded.contains("..")
+        || (decoded.contains('%')
+            && percent_encoding::percent_decode_str(&decoded)
+                .decode_utf8_lossy()
+                .contains(".."))
+}
+
+/// The raw path slice of `url` before `?query` / `#fragment`, used to catch
+/// dot-segment traversals (`%2e%2e`) before `url::Url::parse` normalizes them.
+fn raw_url_path(url: &str) -> &str {
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((_, after_scheme)) = without_qf.split_once("://") else {
+        return "";
+    };
+    after_scheme
+        .find(['/', '\\'])
+        .map_or("", |idx| &after_scheme[idx..])
+}
+
 /// What follows `/v2/` in a call to TIDAL's openapi, query included: only
 /// `https://openapi.tidal.com/v2/...`, on its own port, whatever else the
 /// address names. The app's session goes nowhere else.
@@ -1840,7 +1940,7 @@ fn open_api_target(url: &str) -> Option<String> {
         return None;
     }
     let path = parsed.path().strip_prefix("/v2/")?;
-    if path.is_empty() || path.contains("..") {
+    if path.is_empty() || has_dotdot_path(path) || has_dotdot_path(raw_url_path(url)) {
         return None;
     }
     Some(match parsed.query() {
@@ -1915,7 +2015,7 @@ fn tidal_path(url: &str, version: &str) -> Option<(String, Vec<(String, String)>
         return None;
     }
     let path = parsed.path().strip_prefix(version)?.to_string();
-    if path.is_empty() || path.contains("..") {
+    if path.is_empty() || has_dotdot_path(&path) || has_dotdot_path(raw_url_path(url)) {
         return None;
     }
     let query = parsed
@@ -2088,10 +2188,35 @@ mod tests {
             "https://openapi.tidal.com/v2/",
             "https://openapi.tidal.com/v2/%2e%2e/%2e%2e/admin",
             "https://openapi.tidal.com/v2/a/..%2f..%2fb",
+            "https://openapi.tidal.com/v2/tracks/%2e%2e%2fsecret",
+            "https://openapi.tidal.com/v2/tracks/%2E%2e%2Fsecret",
+            "https://openapi.tidal.com/v2/tracks/.%2E%2fsecret",
+            "https://openapi.tidal.com/v2/tracks/%2E%2e/playlists",
+            "https://openapi.tidal.com/v2/tracks/%252e%252e/playlists",
             "not an address",
         ] {
             assert_eq!(open_api_target(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn tidal_path_rejects_percent_encoded_dotdot_traversal() {
+        for bad in [
+            "https://api.tidal.com/v1/tracks/1/%2e%2e%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2E%2e%2Fsecret",
+            "https://api.tidal.com/v1/tracks/1/.%2e%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2e.%2fsecret",
+            "https://api.tidal.com/v1/tracks/1/%2E%2E/users/1",
+            "https://api.tidal.com/v1/tracks/1/%252e%252e/users/1",
+            "https://desktop.tidal.com/v1/users/1/..%2ffavorites",
+        ] {
+            assert_eq!(tidal_path(bad, "/v1/"), None, "{bad}");
+        }
+        // Legitimate paths (including `..` inside query values) remain allowed.
+        let (path, query) = tidal_path("https://api.tidal.com/v1/search/tracks?query=a..b", "/v1/")
+            .expect("valid v1 path");
+        assert_eq!(path, "search/tracks");
+        assert_eq!(query, vec![("query".into(), "a..b".into())]);
     }
 
     #[test]
@@ -2875,6 +3000,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:1", 1, "1", "track", S::Playing, 30.0, 200.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2883,6 +3009,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:2", 2, "2", "track", S::Playing, 0.0, 180.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2892,6 +3019,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:2", 2, "2", "track", S::Playing, 178.5, 180.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2900,6 +3028,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 3, "3", "track", S::Playing, 0.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             Some(("2".into(), "track"))
@@ -2909,6 +3038,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 3, "3", "track", S::Playing, 149.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             None
@@ -2917,6 +3047,7 @@ mod tests {
             t.observe(
                 Some(("tidal:track:3", 4, "3", "track", S::Playing, 0.0, 150.0)),
                 0,
+                (0, None),
                 false
             ),
             Some(("3".into(), "track"))
@@ -2926,12 +3057,159 @@ mod tests {
             t.observe(
                 Some(("tidal:video:9", 5, "9", "video", S::Playing, 119.0, 120.0)),
                 0,
+                (0, None),
                 false
             ),
             None
         );
-        assert_eq!(t.observe(None, 0, false), Some(("9".into(), "video")));
-        assert_eq!(t.observe(None, 0, false), None);
+        assert_eq!(
+            t.observe(None, 0, (0, None), false),
+            Some(("9".into(), "video"))
+        );
+        assert_eq!(t.observe(None, 0, (0, None), false), None);
+    }
+
+    #[test]
+    fn track_end_tracker_emits_from_explicit_engine_seq_even_after_long_sleep() {
+        use crate::luna::PlaybackState as S;
+        let mut t = TrackEndTracker::default();
+        // Last observed UI snapshot was 45 s before track end (occluded sleep).
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:10", 1, "10", "track", S::Playing, 30.0, 180.0)),
+                0,
+                (0, None),
+                false
+            ),
+            None
+        );
+        // Engine jumped straight to track 11 with explicit track_ended_seq = 1.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:11", 2, "11", "track", S::Playing, 0.0, 200.0)),
+                0,
+                (1, Some("tidal:track:10")),
+                false
+            ),
+            Some(("10".into(), "track"))
+        );
+        // Repeating the same sequence does not double-fire.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:11", 2, "11", "track", S::Playing, 1.0, 200.0)),
+                0,
+                (1, Some("tidal:track:10")),
+                false
+            ),
+            None
+        );
+        // Session reset (seq = 0) clears the baseline without emitting a fake ENDED,
+        // and the next session's first natural end (seq = 1) emits cleanly.
+        assert_eq!(t.observe(None, 0, (0, None), false), None);
+        assert_eq!(
+            t.observe(None, 0, (1, Some("tidal:video:77")), false),
+            Some(("77".into(), "video"))
+        );
+    }
+
+    #[test]
+    fn track_end_tracker_does_not_double_emit_across_intermediate_ended_state() {
+        use crate::luna::PlaybackState as S;
+        let mut t = TrackEndTracker::default();
+        // Track A playing near end.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 178.5, 180.0)),
+                0,
+                (0, None),
+                false,
+            ),
+            None
+        );
+        // Intermediate state while waiting for autoplay: track A is still
+        // reported as current/playing, and explicit track_ended_seq bumps to 1.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 179.5, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            Some(("20".into(), "track"))
+        );
+        // Another tick still on the same ended occurrence must not re-arm last_playing.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:20", 1, "20", "track", S::Playing, 180.0, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        // Subsequent transition to Track B must NOT emit a duplicate ENDED for Track A.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Playing, 0.0, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        // Track B is now tracked normally and emits ENDED when it finishes.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Playing, 198.5, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:21", 2, "21", "track", S::Idle, 200.0, 200.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            Some(("21".into(), "track"))
+        );
+
+        // Repeat-track atomic transition (same URI, new occurrence seq = 3 -> 4)
+        // emits once and keeps tracking the new occurrence.
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 3, "30", "track", S::Playing, 179.0, 180.0)),
+                0,
+                (1, Some("tidal:track:20")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 4, "30", "track", S::Playing, 0.0, 180.0)),
+                0,
+                (2, Some("tidal:track:30")),
+                false,
+            ),
+            Some(("30".into(), "track"))
+        );
+        assert_eq!(
+            t.observe(
+                Some(("tidal:track:30", 4, "30", "track", S::Playing, 179.0, 180.0)),
+                0,
+                (2, Some("tidal:track:30")),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            t.observe(None, 0, (2, Some("tidal:track:30")), false),
+            Some(("30".into(), "track"))
+        );
     }
 
     #[test]

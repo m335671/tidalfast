@@ -352,45 +352,66 @@
 		reshaped.clear();
 		return out;
 	};	D.styleGen = () => styleGen;
-	// The pointer moved from one element to another. Only the elements
-	// whose `:hover` state changes (those over the old one and not the new
-	// one, and the other way round) that a compound reading `:hover` can
-	// match (`subjects`), and what a selector can reach from them, can match
-	// differently: each of them is handed over, and css.js forgets what the
-	// compounds it matches reach (the element, what is inside it, the
-	// siblings after it) while every other element keeps its cascade, as
-	// Chromium invalidates a hover change; a row's hover restyled the whole
-	// page before.
+	// The pointer moved or a press started/ended. Only the elements whose
+	// `:hover` / `:active` state changed (those over the old one and not the
+	// new one, and the other way round) that a matching compound can match
+	// (`subjects`), and what a selector can reach from them, can match
+	// differently. When nothing matches (or `tryForgetState` sees nothing
+	// cached can change), no generation bumps and no overlay build runs.
 	let hoverGen = 0;
+	let activeGen = 0;
 	const hoverTops = new Set();
-	const hoverMoved = (was, now, subjects) => {
+	const activeTops = new Set();
+	const flatAnc = (e) => e.parentElement ?? (e.parentNode instanceof ShadowRoot ? e.parentNode.host : null);
+	const collectStateChanged = (was, now, subjects) => {
 		const chain = (e) => {
 			const out = new Set();
-			for (let x = e; x; x = x.parentElement) out.add(x);
+			for (let x = e; x; x = flatAnc(x)) out.add(x);
 			return out;
 		};
 		const overWas = chain(was);
 		const overNow = chain(now);
+		const changed = [];
 		const add = (e, other) => {
-			for (let x = e; x && !other.has(x); x = x.parentElement) if (subjects.some((c) => compoundTest(x, c, null))) hoverTops.add(x);
+			for (let x = e; x && !other.has(x); x = flatAnc(x)) if (subjects.some((c) => compoundTest(x, c, null))) changed.push(x);
 		};
 		add(was, overNow);
 		add(now, overWas);
-		hoverGen++;
-		bumpHost();
+		return changed;
+	};
+	const stateMoved = (which, was, now, subjects) => {
+		const changed = collectStateChanged(was, now, subjects);
+		if (!changed.length) return;
+		const eager = L.css?.tryForgetState?.(which, changed);
+		if (eager === false) return;
+		if (which === "active") {
+			if (eager === null) for (const x of changed) activeTops.add(x);
+			activeGen++;
+		} else {
+			if (eager === null) for (const x of changed) hoverTops.add(x);
+			hoverGen++;
+		}
+		if (eager === true) L.css.syncStateGen(which);
 		contentDirty();
 	};
-	// The hovered element taken out of the document (the row under the
-	// pointer scrolled away): the elements that held it lose `:hover` as it
-	// goes, so the chain it had then is kept (`unhover`) and css.js forgets,
-	// before it uses any cascade, those a `:hover` compound matches, with
-	// what is inside them (`loseHover`). The next hover event restyled the
-	// whole page instead, and until it came the chain kept its hover look.
+	const hoverMoved = (was, now, subjects) => stateMoved("hover", was, now, subjects);
+	const activeMoved = (was, now, subjects) => stateMoved("active", was, now, subjects);
+	// A hovered or pressed element taken out of the document (the row under
+	// the pointer scrolled away, or a pressed button removed): the elements
+	// that held it lose `:hover` / `:active` as it goes, so its ancestor
+	// chain is kept (`unhover` / `unpress`) and css.js forgets matching
+	// elements before using any cascade (`loseHover` / `loseActive`).
 	let hoverLost = null;
+	let activeLost = null;
 	const unhover = (c) => {
-		if (!hovered || !(c instanceof Element) || !c.isConnected || !(c === hovered || c.contains(hovered))) return;
+		if (!hovered || !(c instanceof Element) || !c.isConnected || !(c === hovered || flatContains(c, hovered))) return;
 		hoverLost ??= new Set();
-		for (let x = hovered; x; x = x.parentElement) hoverLost.add(x);
+		for (let x = hovered; x; x = flatAnc(x)) hoverLost.add(x);
+	};
+	const unpress = (c) => {
+		if (!pressed || !(c instanceof Element) || !c.isConnected || !(c === pressed || flatContains(c, pressed))) return;
+		activeLost ??= new Set();
+		for (let x = pressed; x; x = flatAnc(x)) activeLost.add(x);
 	};
 	D.loseHover = (subjects) => {
 		if (!hoverLost) return;
@@ -399,16 +420,39 @@
 		// No `:hover` rule, or one any element may answer (the next hover
 		// event restyles the page then).
 		if (!subjects) return;
-		for (const x of lost) if (subjects.some((c) => compoundTest(x, c, null))) hoverTops.add(x);
-		hoverGen++;
-		bumpHost();
+		let hit = false;
+		for (const x of lost)
+			if (subjects.some((c) => compoundTest(x, c, null))) {
+				hoverTops.add(x);
+				hit = true;
+			}
+		if (hit) hoverGen++;
+	};
+	D.loseActive = (subjects) => {
+		if (!activeLost) return;
+		const lost = activeLost;
+		activeLost = null;
+		if (!subjects) return;
+		let hit = false;
+		for (const x of lost)
+			if (subjects.some((c) => compoundTest(x, c, null))) {
+				activeTops.add(x);
+				hit = true;
+			}
+		if (hit) activeGen++;
 	};
 	D.hoverGen = () => hoverGen;
-	// Moves when any of the five generations does (each only grows).
-	D.genSum = () => domGen + structGen + styleGen + hoverGen + cssVersion;
+	D.activeGen = () => activeGen;
+	// Moves when any of the six generations does (each only grows).
+	D.genSum = () => domGen + structGen + styleGen + hoverGen + activeGen + cssVersion;
 	D.takeHoverTops = () => {
 		const out = [...hoverTops];
 		hoverTops.clear();
+		return out;
+	};
+	D.takeActiveTops = () => {
+		const out = [...activeTops];
+		activeTops.clear();
 		return out;
 	};
 	D.takeRestyled = () => {
@@ -709,6 +753,10 @@
 			}
 			return ok;
 		}
+		if (ok && kind === "file" && el._hostKey === undefined && !el.hasAttribute("disabled")) {
+			el.showPicker?.();
+			return ok;
+		}
 		if (!ok || typeof el?.closest !== "function") return ok;
 		const label = el.closest("label");
 		if (!label) return ok;
@@ -988,6 +1036,7 @@
 			const prev = this.childNodes[i - 1] ?? null;
 			const next = this.childNodes[i + 1] ?? null;
 			unhover(c);
+			unpress(c);
 			if (!(this instanceof Element && (SKIP.has(this.localName) || this._sprite))) {
 				const w = (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				if (w) for (let p = this; p; p = parentUp(p)) p._injCount = (p._injCount ?? 0) - w;
@@ -1069,6 +1118,7 @@
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
 				unhover(c);
+				unpress(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			}
@@ -2194,6 +2244,7 @@
 				if (!skipC) deltaW -= (c._inInjSelf ?? 0) + (c._injCount ?? 0);
 				c._inInjSelf = 0;
 				unhover(c);
+				unpress(c);
 				c.parentNode = null;
 				if (c._hostKey !== undefined && !reconciling) c._pluginRemoved = true;
 			}
@@ -5551,12 +5602,14 @@
 			return;
 		}
 		if (type === "active") {
-			// The primary button pressed (`down`) or let go: `:active` rules
-			// and TIDAL's rules for a press change what they reach.
+			// The primary button pressed (`down`) or let go: only `:active` styles change.
 			const now = data?.down === true ? el : null;
 			if (pressed !== now) {
+				const was = pressed;
 				pressed = now;
-				markDirty();
+				const reach = L.css?.activeReach?.() ?? null;
+				if (reach === "all") markDirty();
+				else if (reach) activeMoved(was?.isConnected ? was : null, now, reach);
 			}
 			return;
 		}
@@ -5706,6 +5759,7 @@
 		shownNodes.set(el, v);
 		if (memoStack.length) memoStack.at(-1).shown.push([el, v]);
 	};
+	const isTopLayer = (n) => (!!n._popoverOpen && n.isConnected && n.hasAttribute("popover")) || (n.localName === "dialog" && !!n._modal && n.isConnected && n.hasAttribute("open"));
 	const buildVNode = (n, comp, anchor) => {
 		if (nodeBudget <= 0) {
 			overBudget = true;
@@ -5728,6 +5782,7 @@
 		const ver = n._injTreeVer ?? 0;
 		const stNow = comp.get(n);
 		const boxesNow = curBoxes?.get(n);
+		const topLayerNow = isTopLayer(n);
 		if (
 			memo &&
 			memo.ver === ver &&
@@ -5735,6 +5790,7 @@
 			memo.anchor === anchor &&
 			memo.st === stNow &&
 			memo.boxes === boxesNow &&
+			memo.topLayer === topLayerNow &&
 			(!memo.hasMedia || memo.mediaVer === mediaVer) &&
 			!n._before &&
 			!slotStyled.has(n) &&
@@ -5762,6 +5818,7 @@
 			v = { id: vidOf(n), tag: n.localName };
 			if (n === focused) v.focused = true;
 			if (n._animGen) v.anim_gen = n._animGen;
+			if (topLayerNow) v.top_layer = true;
 			regShown(n, v);
 			const attrs = [];
 			for (const k of n._attrs.keys()) if (k !== "style") attrs.push([k, n.getAttribute(k)]);
@@ -5895,7 +5952,7 @@
 				if (!frame.ok || overBudget) parentFrame.ok = false;
 			}
 			if (frame.ok && !overBudget && !slotStyled.has(n) && v) {
-				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
+				n._vMemo = { ver, lsVer, anchor, st: stNow, boxes: boxesNow, topLayer: topLayerNow, hasMedia: frame.hasMedia, mediaVer, count: startBudget - nodeBudget, vnodes: frame.vnodes, shown: frame.shown, v };
 			} else {
 				n._vMemo = null;
 			}
@@ -6006,16 +6063,33 @@
 			if (invisibleAt(parent) && (!(el instanceof Element) || ownVisibility(el) === undefined)) return { ...(style ?? {}), visibility: "hidden" };
 			return style;
 		};
-		// The boxes inside an unpositioned element in `body` whose box is
-		// the window's: `position: fixed` (no `transform` or `filter` on the
-		// way), and `absolute` with no positioned element on the way. The UI
-		// draws only positioned elements at the window's level, so these
-		// are taken out and drawn there, after their element, with what
-		// they inherit on the way (album-editions' "Versions" button, fixed
-		// inside a plain host).
-		const liftFixed = (v) => {
+		// Boxes whose containing block is the viewport: `top_layer` (open
+		// popovers and modal dialogs, escaping every ancestor clip/transform),
+		// `position: fixed` (when no ancestor sets `transform`/`filter`), and
+		// `position: absolute` directly under `body` with no positioned
+		// ancestor. Lifted out so the UI draws them at window level with the
+		// inherited properties collected along the way.
+		const trapsFixedBlock = (st) => !!(st?.transform && st.transform !== "none") || !!(st?.filter && st.filter !== "none");
+		const hostTrapsFixed = (el) => {
+			for (let p = el.parentElement; p && p !== body && p !== html; p = p.parentElement) {
+				if (trapsFixedBlock(comp.get(p))) return true;
+			}
+			return false;
+		};
+		const applyLiftInh = (node, inh) => {
+			const st = node.style ?? {};
+			const add = {};
+			let hasAdd = false;
+			for (const k of LIFT_INHERITED)
+				if (inh[k] !== undefined && st[k] === undefined) {
+					add[k] = inh[k];
+					hasAdd = true;
+				}
+			return hasAdd ? { ...node, style: { ...add, ...st } } : node;
+		};
+		const liftFixed = (v, allowAbsolute = true, allowFixed = true) => {
 			const out = [];
-			const walk = (node, inh, positionedAbove) => {
+			const walk = (node, inh, positionedAbove, fixedTrapped) => {
 				if (!node.children || String(node.style?.display ?? "").trim() === "none") return node;
 				let changed = false;
 				const nextKids = [];
@@ -6025,26 +6099,24 @@
 						continue;
 					}
 					const st = c.style ?? {};
+					const disp = String(st.display ?? "").trim();
 					const pos = String(st.position ?? "").trim();
-					if (pos === "fixed" || (pos === "absolute" && !positionedAbove)) {
-						const add = {};
-						let hasAdd = false;
-						for (const k of LIFT_INHERITED)
-							if (inh[k] !== undefined && st[k] === undefined) {
-								add[k] = inh[k];
-								hasAdd = true;
-							}
-						out.push(hasAdd ? { ...c, style: { ...add, ...st } } : c);
+					const next = { ...inh };
+					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
+					const cTraps = trapsFixedBlock(st);
+					if (c.top_layer && disp !== "none") {
+						const inner = walk(c, next, true, cTraps);
+						out.push(applyLiftInh(inner, inh));
 						changed = true;
 						continue;
 					}
-					if (st.transform || st.filter) {
-						nextKids.push(c);
+					if (disp !== "none" && ((!fixedTrapped && allowFixed && pos === "fixed") || (allowAbsolute && pos === "absolute" && !positionedAbove))) {
+						const inner = walk(c, next, true, cTraps);
+						out.push(applyLiftInh(inner, inh));
+						changed = true;
 						continue;
 					}
-					const next = { ...inh };
-					for (const k of LIFT_INHERITED) if (st[k] !== undefined) next[k] = st[k];
-					const c2 = walk(c, next, positionedAbove || POSITIONED.test(pos));
+					const c2 = walk(c, next, positionedAbove || POSITIONED.test(pos), fixedTrapped || cTraps);
 					if (c2 !== c) changed = true;
 					nextKids.push(c2);
 				}
@@ -6054,11 +6126,11 @@
 				else delete copy.children;
 				return copy;
 			};
-			if (!v.style?.transform && !v.style?.filter) {
-				const inh = {};
-				for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
-				v = walk(v, inh, String(v.style?.position ?? "").trim() === "relative");
-			}
+			const inh = {};
+			for (const k of LIFT_INHERITED) if (v.style?.[k] !== undefined) inh[k] = v.style[k];
+			const rootPos = String(v.style?.position ?? "").trim();
+			const rootTraps = trapsFixedBlock(v.style);
+			v = walk(v, inh, POSITIONED.test(rootPos), !allowFixed || rootTraps);
 			return { v, out };
 		};
 		let hostsOut = {};
@@ -6129,13 +6201,31 @@
 					v = { ...v, style };
 					shownNodes.delete(k);
 				}
-				if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(String(v.style?.position ?? "").trim())) {
-					const lifted = liftFixed(v);
+				const posCss = String(v.style?.position ?? "").trim();
+				const dispCss = String(v.style?.display ?? "").trim();
+				const atRoot =
+					anchor === "" ||
+					anchor === "shell" ||
+					anchor === "market" ||
+					(isHost(parent) && (parent._hostKey === "shell" || parent._hostKey === "market")) ||
+					parent === body ||
+					parent === html;
+				const trappedFixed = !atRoot && hostTrapsFixed(k);
+				if (dispCss !== "none" && (v.top_layer || (!atRoot && posCss === "fixed" && !trappedFixed))) {
+					const lifted = liftFixed(v, false, true);
+					v = lifted.v;
+					push("", "append", v);
+					for (const f of lifted.out) push("", "append", f);
+				} else if (anchor === "" && !/^(fixed|absolute|sticky)$/.test(posCss)) {
+					const lifted = liftFixed(v, true, true);
 					v = lifted.v;
 					push(anchor, pos, v);
 					for (const f of lifted.out) push(anchor, pos, f);
 				} else {
+					const lifted = liftFixed(v, false, !trappedFixed);
+					v = lifted.v;
 					push(anchor, pos, v);
+					for (const f of lifted.out) push("", "append", f);
 				}
 			}
 		};
@@ -6934,6 +7024,111 @@
 		"box-sizing": /^(content-box|border-box|revert|revert-layer|initial|inherit|unset)$/i,
 		"pointer-events": /^(auto|none|visiblepainted|visiblefill|visiblestroke|visible|painted|fill|stroke|all|bounding-box|revert|revert-layer|initial|inherit|unset)$/i,
 	};
+	const COLOR_PROPS = new Set([
+		"color",
+		"background-color",
+		"border-top-color",
+		"border-right-color",
+		"border-bottom-color",
+		"border-left-color",
+		"outline-color",
+		"text-decoration-color",
+		"caret-color",
+		"column-rule-color",
+		"accent-color",
+		"fill",
+		"stroke",
+	]);
+	const SYSTEM_COLORS = /^(canvas|canvastext|linktext|visitedtext|activetext|buttonface|buttontext|buttonborder|field|fieldtext|highlight|highlighttext|selecteditem|selecteditemtext|mark|marktext|graytext|accentcolor|accentcolortext)$/i;
+	const REL_COLOR_RE = /^(rgba?|hsla?|hwba?|oklab|oklch|lab|lch|color)\(\s*from\s+([\s\S]+)\)$/i;
+	const COLOR_SPACES_RE = /^(srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d65|xyz-d50)$/i;
+	const splitTopCommaCss = (s) => {
+		const out = [];
+		let depth = 0,
+			q = null,
+			start = 0;
+		for (let i = 0; i < s.length; i++) {
+			const ch = s[i];
+			if (q) {
+				if (ch === "\\") i++;
+				else if (ch === q) q = null;
+			} else if (ch === '"' || ch === "'") q = ch;
+			else if (ch === "(") depth++;
+			else if (ch === ")") depth--;
+			else if (ch === "," && depth === 0) {
+				out.push(s.slice(start, i).trim());
+				start = i + 1;
+			}
+		}
+		out.push(s.slice(start).trim());
+		return out;
+	};
+	const replaceValidLightDark = (s, depth) => {
+		if (!/light-dark\s*\(/i.test(s)) return s;
+		let out = "";
+		let i = 0;
+		const re = /light-dark\s*\(/gi;
+		for (;;) {
+			re.lastIndex = i;
+			const m = re.exec(s);
+			if (!m) break;
+			if (m.index > 0 && /[\w-]/.test(s[m.index - 1])) {
+				out += s.slice(i, re.lastIndex);
+				i = re.lastIndex;
+				continue;
+			}
+			out += s.slice(i, m.index);
+			let pd = 1,
+				j = re.lastIndex;
+			for (; j < s.length && pd > 0; j++) {
+				if (s[j] === "(") pd++;
+				else if (s[j] === ")") pd--;
+			}
+			if (pd !== 0) return null;
+			const parts = splitTopCommaCss(s.slice(re.lastIndex, j - 1));
+			if (parts.length !== 2 || !isSupportedColor(parts[0], depth + 1) || !isSupportedColor(parts[1], depth + 1)) return null;
+			out += "#000000";
+			i = j;
+		}
+		return out + s.slice(i);
+	};
+	const isSupportedColor = (raw, depth = 0) => {
+		if (depth > 8) return false;
+		const v = String(raw ?? "").trim();
+		if (!v) return false;
+		if (/^(transparent|currentcolor)$/i.test(v) || SYSTEM_COLORS.test(v)) return true;
+		if (/\bvar\(/i.test(v)) return balancedCssValue(v);
+		if (/^light-dark\s*\(/i.test(v) && v.endsWith(")")) {
+			const parts = splitTopCommaCss(v.slice(v.indexOf("(") + 1, -1));
+			return parts.length === 2 && isSupportedColor(parts[0], depth + 1) && isSupportedColor(parts[1], depth + 1);
+		}
+		const rm = REL_COLOR_RE.exec(v);
+		if (rm) {
+			const body = rm[2].trim();
+			if (!body) return false;
+			let end = 0,
+				pd = 0;
+			while (end < body.length) {
+				const ch = body[end];
+				if (ch === "(") pd++;
+				else if (ch === ")") pd = Math.max(0, pd - 1);
+				else if (pd === 0 && /\s/.test(ch)) break;
+				end++;
+			}
+			const origin = body.slice(0, end);
+			const rest = body.slice(end).trim();
+			if (!rest || !isSupportedColor(origin, depth + 1)) return false;
+			if (rm[1].toLowerCase() === "color") {
+				const sp = /^([a-z0-9-]+)\s+\S/i.exec(rest);
+				if (!sp || !COLOR_SPACES_RE.test(sp[1])) return false;
+			}
+			return true;
+		}
+		const flat = replaceValidLightDark(v, depth);
+		if (flat === null) return false;
+		if (L.media?.parseColor) return L.media.parseColor(flat) !== null;
+		return true;
+	};
 	const supportsDecl = (prop, val) => {
 		const p = String(prop ?? "").trim().toLowerCase();
 		const v = String(val ?? "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
@@ -6946,6 +7141,11 @@
 		if (p in SUPPORTS_ENUMS) return SUPPORTS_ENUMS[p].test(v);
 		if (p === "filter" || p === "-webkit-filter" || p === "backdrop-filter" || p === "-webkit-backdrop-filter") {
 			return /^none$/i.test(v) || /(blur|brightness|contrast|drop-shadow|grayscale|hue-rotate|invert|opacity|saturate|sepia|url)\s*\(/i.test(v);
+		}
+		if (COLOR_PROPS.has(p)) {
+			if ((p === "fill" || p === "stroke") && /^(none|context-fill|context-stroke|url\([\s\S]+\))$/i.test(v)) return true;
+			if ((p === "caret-color" || p === "accent-color") && /^auto$/i.test(v)) return true;
+			return isSupportedColor(v, 0);
 		}
 		return true;
 	};

@@ -46,7 +46,7 @@ const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 const REMOTE_FRESH: Duration = Duration::from_secs(60);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How old the saved resume point may grow while music plays.
-const SESSION_REFRESH: Duration = Duration::from_secs(10);
+const SESSION_REFRESH: Duration = Duration::from_secs(45);
 /// Changed settings and session state are written this long after the
 /// last write, so a run of changes is written once.
 const SAVE_DELAY: Duration = Duration::from_secs(2);
@@ -419,6 +419,8 @@ pub struct App {
     /// Whether the desktop asks for less motion.
     pub motion: crate::motion::Motion,
     pub window_hidden: bool,
+    /// Window is hidden, minimised, or fully covered by other windows.
+    window_unseen: bool,
     /// Identifier of the `egui::Context` currently attached to this app, so
     /// stale video textures and decoder threads are stopped on hide/recreate.
     attached_ctx_id: Option<u64>,
@@ -517,6 +519,9 @@ pub struct App {
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
     remote_poll_pending: bool,
+    /// A one-shot remote poll was explicitly asked for (for example, local
+    /// playback stopped and another device may have taken over).
+    remote_poll_requested: bool,
     /// When a poll last went out early for the end of a song on another
     /// device.
     remote_end_polled_at: Option<Instant>,
@@ -632,6 +637,8 @@ pub struct App {
     pub save_later: crate::save_later::SaveLater,
     /// TIDAL Upload: the Upload page and the uploads under way.
     pub uploads: crate::uploads::Uploads,
+    /// TIDAL 2.49.0 Studio, Edit Profile, Insights, and Upload folders.
+    pub studio: crate::studio::StudioState,
     /// Collection > Purchases.
     pub purchases: Loadable<std::sync::Arc<crate::api::tidal::save_later::Purchases>>,
     pub accents: HashMap<String, Color32>,
@@ -849,6 +856,15 @@ pub struct App {
     /// A TIDAL link handed over from outside, waiting for the account
     /// to be signed in and, for a song, for its album to be known.
     pending_link: Option<String>,
+    /// `tidaluna://` links received before Luna started, delivered once it is up.
+    pending_plugin_links: Vec<String>,
+    /// Validated HTTPS plugin URL from a `tidaluna://settings/store?installFromURL=...`
+    /// deep link awaiting explicit user confirmation before installation.
+    pending_plugin_install_confirm: Option<String>,
+    /// Pages hydrated from offline download stubs that should refetch once online.
+    offline_hydrated: HashSet<Page>,
+    /// Subset of `offline_hydrated` currently awaiting a refetch response.
+    offline_refetching: HashSet<Page>,
     /// The songs behind the links last copied from a track table, so a
     /// paste of those links adds rows with their names straight away.
     copied_songs: Vec<PlayableItem>,
@@ -884,6 +900,8 @@ pub struct App {
     pub pixels_per_point: f32,
     /// Native plugin ports and the Luna plugin runtime.
     pub plugins: crate::plugins::Plugins,
+    /// Per-frame dirty-check and route cache for `luna_sync`.
+    luna_sync_cache: plugins::LunaSyncCache,
     /// Track to highlight and scroll to once its album page loads from a track deep link.
     pub highlight_track: Option<(String, String)>,
     /// Playlist or mix URIs requested via `ContextQueueSongs` to append to the
@@ -907,10 +925,9 @@ fn media_app() -> fastframe_now_playing::App {
     app
 }
 
-/// Builds the OS media-controls snapshot (Windows SMTC, Linux MPRIS, macOS Now
-/// Playing) from the current [`NowPlaying`] state so external scrobblers and
-/// system overlays receive complete, accurate track metadata.
-fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState, Vec<String>) {
+/// Trimmed non-empty artist names published to OS media controls, falling back
+/// to the subtitle when the structured artist list is empty.
+fn normalized_media_artists(now: &NowPlaying) -> Vec<String> {
     let mut artists: Vec<String> = now
         .artists
         .iter()
@@ -924,6 +941,41 @@ fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState
             artists.push(fallback.to_string());
         }
     }
+    artists
+}
+
+/// Allocation-free check matching `last` against [`normalized_media_artists`].
+fn media_artists_match(last: &[String], now: &NowPlaying) -> bool {
+    let mut expected = now
+        .artists
+        .iter()
+        .map(|artist| artist.name.trim())
+        .filter(|name| !name.is_empty());
+    let Some(first) = expected.next() else {
+        let fallback = now.subtitle.trim();
+        return if fallback.is_empty() {
+            last.is_empty()
+        } else {
+            last.len() == 1 && last[0] == fallback
+        };
+    };
+    let mut last_iter = last.iter();
+    if last_iter.next().map(String::as_str) != Some(first) {
+        return false;
+    }
+    for name in expected {
+        if last_iter.next().map(String::as_str) != Some(name) {
+            return false;
+        }
+    }
+    last_iter.next().is_none()
+}
+
+/// Builds the OS media-controls snapshot (Windows SMTC, Linux MPRIS, macOS Now
+/// Playing) from the current [`NowPlaying`] state so external scrobblers and
+/// system overlays receive complete, accurate track metadata.
+fn build_media_state(now: &NowPlaying, art_file: Option<PathBuf>) -> (MediaState, Vec<String>) {
+    let artists = normalized_media_artists(now);
     let track = (!now.title.trim().is_empty()).then(|| MediaTrack {
         id: now.uri.clone(),
         title: now.title.clone(),
@@ -1241,6 +1293,7 @@ impl App {
             budget: crate::power::Budget::default(),
             motion: crate::motion::Motion::default(),
             window_hidden: false,
+            window_unseen: false,
             attached_ctx_id: None,
             hide_intent: false,
             wants_show: false,
@@ -1296,6 +1349,7 @@ impl App {
             remote: None,
             remote_polled_at: Instant::now() - REMOTE_POLL_UNSEEN,
             remote_poll_pending: false,
+            remote_poll_requested: false,
             remote_end_polled_at: None,
             remote_command_at: None,
             remote_poll_seq: 0,
@@ -1369,6 +1423,7 @@ impl App {
             blocked_fetched: false,
             save_later: Default::default(),
             uploads: Default::default(),
+            studio: Default::default(),
             purchases: Loadable::NotLoaded,
             accents: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -1483,6 +1538,10 @@ impl App {
             account_caches_generation: 0,
             account_caches_due: false,
             pending_link: None,
+            pending_plugin_links: Vec::new(),
+            pending_plugin_install_confirm: None,
+            offline_hydrated: HashSet::new(),
+            offline_refetching: HashSet::new(),
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             update: None,
@@ -1503,6 +1562,7 @@ impl App {
             eq_ui: crate::ui::equalizer::EqUi::default(),
             pixels_per_point: 1.0,
             plugins,
+            luna_sync_cache: plugins::LunaSyncCache::default(),
             highlight_track: None,
             pending_context_queue_append: HashSet::new(),
             thumbbar_refresh: false,
@@ -2629,11 +2689,15 @@ impl App {
                               track: &crate::api::models::Track| {
             if let Some(album) = &track.album {
                 if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
-                    if let Some(id) = track
-                        .id
-                        .as_deref()
-                        .or_else(|| crate::util::uri_id(&track.uri))
-                    {
+                    let key = if track.uri.starts_with("tidal:video:") {
+                        Some(track.uri.as_str())
+                    } else {
+                        track
+                            .id
+                            .as_deref()
+                            .or_else(|| crate::util::uri_id(&track.uri))
+                    };
+                    if let Some(id) = key {
                         art.seed_track(id, url.to_string());
                     }
                     if !album.id.is_empty() {
@@ -2652,8 +2716,9 @@ impl App {
                 if entry.image.is_empty() {
                     continue;
                 }
-                if let Some(id) = crate::util::uri_id(&entry.uri) {
-                    self.activity.art.seed_track(id, entry.image.clone());
+                let key = Self::activity_track_art_key(&entry.uri);
+                if !key.is_empty() {
+                    self.activity.art.seed_track(key, entry.image.clone());
                 }
                 if let Some(album_id) = crate::util::uri_id(&entry.album_uri) {
                     self.activity.art.seed_album(album_id, entry.image.clone());
@@ -2700,7 +2765,12 @@ impl App {
         for (id, track) in &self.track_cache {
             if let Some(album) = &track.album {
                 if let Some(url) = crate::api::models::pick_image(&album.images, 160) {
-                    self.activity.art.seed_track(id, url.to_string());
+                    let key = if track.uri.starts_with("tidal:video:") {
+                        track.uri.as_str()
+                    } else {
+                        id.as_str()
+                    };
+                    self.activity.art.seed_track(key, url.to_string());
                     if !album.id.is_empty() {
                         self.activity.art.seed_album(&album.id, url.to_string());
                     }
@@ -2806,8 +2876,9 @@ impl App {
                 .or(track.art_url.as_deref())
                 .filter(|u| !u.is_empty())
             {
-                if let Some(id) = crate::util::uri_id(&track.uri) {
-                    self.activity.art.seed_track(id, url.to_string());
+                let key = Self::activity_track_art_key(&track.uri);
+                if !key.is_empty() {
+                    self.activity.art.seed_track(key, url.to_string());
                 }
                 if let Some(aid) = track.album_uri.as_deref().and_then(crate::util::uri_id) {
                     self.activity.art.seed_album(aid, url.to_string());
@@ -2822,6 +2893,18 @@ impl App {
             }
         }
         self.activity.art.trim_to_cap();
+    }
+
+    /// Cache and lookup key for local My Activity media rows: music videos keep
+    /// their `tidal:video:<id>` URI so the backend hits `/videos/{id}` and never
+    /// collides with track IDs, while audio tracks keep bare IDs for existing
+    /// cache compatibility.
+    fn activity_track_art_key(uri: &str) -> &str {
+        if uri.starts_with("tidal:video:") {
+            uri
+        } else {
+            crate::util::uri_id(uri).unwrap_or_default()
+        }
     }
 
     /// Resolves missing artwork for the rows currently visible in the local
@@ -2865,7 +2948,7 @@ impl App {
                     if !entry.image.is_empty() {
                         continue;
                     }
-                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let track_id = Self::activity_track_art_key(&entry.uri);
                     let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
                     if track_needs_seed(&self.activity.art, track_id, album_id) {
                         saw_miss = true;
@@ -2918,7 +3001,9 @@ impl App {
                     if !item.image.is_empty() {
                         continue;
                     }
-                    if track_needs_seed(&self.activity.art, &item.track_id, &item.album_id) {
+                    let uri = item.uri();
+                    let key = Self::activity_track_art_key(&uri);
+                    if track_needs_seed(&self.activity.art, key, &item.album_id) {
                         saw_miss = true;
                         break;
                     }
@@ -2984,7 +3069,7 @@ impl App {
                     if !entry.image.is_empty() {
                         continue;
                     }
-                    let track_id = crate::util::uri_id(&entry.uri).unwrap_or_default();
+                    let track_id = Self::activity_track_art_key(&entry.uri);
                     let album_id = crate::util::uri_id(&entry.album_uri).unwrap_or_default();
                     queue_track(
                         &mut self.activity.art,
@@ -3048,9 +3133,11 @@ impl App {
                     if !item.image.is_empty() {
                         continue;
                     }
+                    let uri = item.uri();
+                    let key = Self::activity_track_art_key(&uri);
                     queue_track(
                         &mut self.activity.art,
-                        &item.track_id,
+                        key,
                         &item.album_id,
                         &mut want_albums,
                         &mut want_tracks,
@@ -3144,6 +3231,9 @@ impl App {
                     let reachable = reachable && !self.settings.offline_mode;
                     let became_reachable = !self.network_reachable && reachable;
                     self.network_reachable = reachable;
+                    if !reachable {
+                        self.offline_refetching.clear();
+                    }
                     if became_reachable {
                         self.on_network_restored();
                         self.pump_downloads();
@@ -3784,7 +3874,10 @@ impl App {
                 }
                 self.ensure_purchases();
             }
-            Page::Uploads => self.ensure_uploads(),
+            Page::Uploads => self.ensure_upload_folders(None),
+            Page::Studio => self.ensure_studio(),
+            Page::Insights => self.ensure_insights(),
+            Page::UploadFolder(id) => self.ensure_upload_folders(Some(&id)),
             Page::SaveForLater => {
                 if self.save_later.error.is_some() {
                     self.reload_save_later();
@@ -3793,14 +3886,15 @@ impl App {
                 }
             }
             Page::Playlist(id) => {
-                let incomplete = match self.playlist_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.playlist.needs_load()
-                            || !page.items.loaded_once
-                            || page.items.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Playlist(id.clone()))
+                    || match self.playlist_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.playlist.needs_load()
+                                || !page.items.loaded_once
+                                || page.items.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.playlist_pages.get_mut(&id) {
                         page.items.error = None;
@@ -3809,14 +3903,15 @@ impl App {
                 }
             }
             Page::Album(id) => {
-                let incomplete = match self.album_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.album.needs_load()
-                            || !page.tracks.loaded_once
-                            || page.tracks.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Album(id.clone()))
+                    || match self.album_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.album.needs_load()
+                                || !page.tracks.loaded_once
+                                || page.tracks.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.album_pages.get_mut(&id) {
                         page.tracks.error = None;
@@ -3855,14 +3950,15 @@ impl App {
                 }
             }
             Page::Mix(id) => {
-                let incomplete = match self.mix_pages.get(&id) {
-                    None => true,
-                    Some(page) => {
-                        page.mix.needs_load()
-                            || !page.tracks.loaded_once
-                            || page.tracks.error.is_some()
-                    }
-                };
+                let incomplete = self.offline_hydrated.contains(&Page::Mix(id.clone()))
+                    || match self.mix_pages.get(&id) {
+                        None => true,
+                        Some(page) => {
+                            page.mix.needs_load()
+                                || !page.tracks.loaded_once
+                                || page.tracks.error.is_some()
+                        }
+                    };
                 if incomplete {
                     if let Some(page) = self.mix_pages.get_mut(&id) {
                         page.tracks.error = None;
@@ -3934,6 +4030,9 @@ impl App {
         self.album_pages.clear();
         self.artist_pages.clear();
         self.mix_pages.clear();
+        self.offline_hydrated.clear();
+        self.offline_refetching.clear();
+        self.luna_sync_cache.snapshot_sig = None;
         self.artist_top_pages.clear();
         self.radio_pages.clear();
         self.profiles.clear();
@@ -3941,6 +4040,7 @@ impl App {
         self.shelf_pages.clear();
         self.page_titles.clear();
         self.uploads.reset();
+        self.studio.reset();
         self.activity.reset_keeping_art();
         self.user_names.clear();
         self.user_names_missing.clear();
@@ -4108,7 +4208,10 @@ impl App {
         {
             controls.seeked(Duration::from_millis(u64::from(state.position_ms)));
         }
-        if same_uri_replay {
+        if state.seek_sequence != self.local.seek_sequence
+            || same_uri_replay
+            || state.loading != self.local.loading
+        {
             self.media_controls_dirty = true;
         }
         if let Some(error) = &state.error
@@ -4894,11 +4997,14 @@ impl App {
                 self.remote_recheck_at = None;
                 self.poll_remote(true);
             }
+            let local = matches!(self.target(), Target::Local);
             if (self.show_queue_panel || matches!(self.page(), Page::Queue))
                 && !self.queue.is_loading()
-                && self
-                    .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+                && (self.queue_fetched_at.is_none()
+                    || (!local
+                        && self
+                            .queue_fetched_at
+                            .is_some_and(|at| at.elapsed() > Duration::from_secs(20))))
             {
                 self.refresh_queue(false);
             }
@@ -4954,11 +5060,14 @@ impl App {
         {
             self.session_dirty = true;
             // The shuffled order saved is the queue's; keep that fresh.
+            let local = matches!(self.target(), Target::Local);
             if self.is_connected()
                 && !self.queue.is_loading()
-                && self
-                    .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+                && (self.queue_fetched_at.is_none()
+                    || (!local
+                        && self
+                            .queue_fetched_at
+                            .is_some_and(|at| at.elapsed() > Duration::from_secs(60))))
             {
                 self.refresh_queue(false);
             }
@@ -5482,6 +5591,38 @@ impl App {
         }
     }
 
+    fn media_controls_need_update(&self, has_art_file: bool) -> bool {
+        self.media_controls_dirty
+            || match (&self.media_controls_last, self.now_playing_shared()) {
+                (None, _) => true,
+                (Some(last), None) => last.has_track,
+                (Some(last), Some(now)) => {
+                    let same_core = last.has_track
+                        && last.playing == now.playing
+                        && last.uri == now.uri
+                        && last.title == now.title
+                        && last.album == now.album_name
+                        && last.duration_ms == now.duration_ms
+                        && last.art_url.as_deref() == now.art_url.as_deref()
+                        && last.has_art_file == has_art_file
+                        && last.volume_percent == now.volume_percent
+                        && last.shuffle == now.shuffle
+                        && last.repeat == now.repeat
+                        && media_artists_match(&last.artists, &now);
+                    let pos_due = if !now.playing {
+                        last.position_ms != now.position_ms
+                    } else {
+                        let elapsed_ms =
+                            u32::try_from(last.last_position_sent.elapsed().as_millis())
+                                .unwrap_or(u32::MAX);
+                        let expected = last.position_ms.saturating_add(elapsed_ms);
+                        expected.abs_diff(now.position_ms) > 1_500
+                    };
+                    !same_core || pos_due
+                }
+            }
+    }
+
     fn sync_media_controls(&mut self, ctx: &egui::Context) {
         if self.media_controls.is_some() {
             let uncached_url = self.now_playing_shared().and_then(|now| {
@@ -5500,34 +5641,7 @@ impl App {
                     .and_then(|(known, file)| (known == url).then_some(file))
             });
             let has_art_file = art_file.is_some();
-            let needs_update = self.media_controls_dirty
-                || match (&self.media_controls_last, self.now_playing_shared()) {
-                    (None, _) => true,
-                    (Some(last), None) => last.has_track,
-                    (Some(last), Some(now)) => {
-                        let same_core = last.has_track
-                            && last.playing == now.playing
-                            && last.uri == now.uri
-                            && last.title == now.title
-                            && last.album == now.album_name
-                            && last.duration_ms == now.duration_ms
-                            && last.art_url.as_deref() == now.art_url.as_deref()
-                            && last.has_art_file == has_art_file
-                            && last.volume_percent == now.volume_percent
-                            && last.shuffle == now.shuffle
-                            && last.repeat == now.repeat
-                            && last.artists.len() == now.artists.len()
-                            && last
-                                .artists
-                                .iter()
-                                .zip(&now.artists)
-                                .all(|(a, b)| a == &b.name);
-                        let pos_due = last.position_ms != now.position_ms
-                            && (!now.playing
-                                || last.last_position_sent.elapsed() >= Duration::from_secs(1));
-                        !same_core || pos_due
-                    }
-                };
+            let needs_update = self.media_controls_need_update(has_art_file);
             if needs_update {
                 let art_file_owned = art_file.cloned();
                 let (state, snapshot) = match self.now_playing_shared() {
@@ -6186,7 +6300,22 @@ impl App {
             }
             Page::Uploads => {
                 if self.network_reachable {
-                    self.ensure_uploads();
+                    self.ensure_upload_folders(None);
+                }
+            }
+            Page::Studio => {
+                if self.network_reachable {
+                    self.ensure_studio();
+                }
+            }
+            Page::Insights => {
+                if self.network_reachable {
+                    self.ensure_insights();
+                }
+            }
+            Page::UploadFolder(id) => {
+                if self.network_reachable {
+                    self.ensure_upload_folders(Some(&id));
                 }
             }
             Page::SaveForLater => {
@@ -6212,16 +6341,33 @@ impl App {
                         .or_default()
                         .generation = self.load_generation;
                 }
+                if !self.network_reachable {
+                    self.hydrate_offline_playlist(&id);
+                }
+                let page_key = Page::Playlist(id.clone());
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.playlist_pages.entry(id.clone()).or_default();
                 let generation = page.generation;
-                if page.playlist.needs_load() && self.network_reachable {
-                    page.playlist = Loadable::Loading;
+                if (page.playlist.needs_load() || refetch_offline) && self.network_reachable {
+                    if !refetch_offline {
+                        page.playlist = Loadable::Loading;
+                    }
                     self.backend.api(ApiRequest::Playlist {
                         id: id.clone(),
                         generation,
                     });
                 }
-                if !page.items.loaded_once && page.items.can_load_more() {
+                if refetch_offline {
+                    page.items.next_offset = Some(0);
+                    page.items.loading = true;
+                    self.backend.api(ApiRequest::PlaylistItems {
+                        id: id.clone(),
+                        offset: 0,
+                        generation,
+                    });
+                } else if !page.items.loaded_once && page.items.can_load_more() {
                     if self.network_reachable {
                         page.items.loading = true;
                         self.backend.api(ApiRequest::PlaylistItems {
@@ -6255,9 +6401,18 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_album(&id);
                 }
+                let page_key = Page::Album(id.clone());
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.album_pages.entry(id.clone()).or_default();
-                if page.album.needs_load() && self.network_reachable {
-                    page.album = Loadable::Loading;
+                if (page.album.needs_load() || refetch_offline) && self.network_reachable {
+                    if refetch_offline {
+                        page.tracks.loaded_once = false;
+                        page.tracks.next_offset = Some(0);
+                    } else {
+                        page.album = Loadable::Loading;
+                    }
                     self.backend.api(ApiRequest::Album { id: id.clone() });
                 }
                 if self.network_reachable && page.review.needs_load() {
@@ -6339,13 +6494,27 @@ impl App {
                 if !self.network_reachable {
                     self.hydrate_offline_mix(&id);
                 }
+                let page_key = Page::Mix(id.clone());
+                let refetch_offline = self.network_reachable
+                    && self.offline_hydrated.contains(&page_key)
+                    && self.offline_refetching.insert(page_key);
                 let page = self.mix_pages.entry(id.clone()).or_default();
                 if self.network_reachable {
-                    if page.mix.needs_load() {
-                        page.mix = Loadable::Loading;
+                    if page.mix.needs_load() || refetch_offline {
+                        if !refetch_offline {
+                            page.mix = Loadable::Loading;
+                        }
                         self.backend.api(ApiRequest::Mix { id: id.clone() });
                     }
-                    if !page.tracks.loaded_once && page.tracks.can_load_more() {
+                    if refetch_offline {
+                        page.tracks.next_offset = Some(0);
+                        page.tracks.loading = true;
+                        self.backend.api(ApiRequest::MixTracks {
+                            id: id.clone(),
+                            offset: 0,
+                            generation: page.generation,
+                        });
+                    } else if !page.tracks.loaded_once && page.tracks.can_load_more() {
                         page.tracks.loading = true;
                         self.backend.api(ApiRequest::MixTracks {
                             id: id.clone(),
@@ -6475,14 +6644,89 @@ impl App {
             ..Default::default()
         };
         let page = self.album_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
         if page.album.get().is_none() {
             page.album = Loadable::Loaded(album);
+            hydrated = true;
         }
         if (!page.tracks.loaded_once || page.tracks.items.is_empty())
             && (!tracks.is_empty() || kept.tracks.is_empty())
         {
             let total = tracks.len() as u32;
             page.tracks.restore_cached(tracks, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Album(id.to_string()));
+        }
+    }
+
+    /// Hydrates a downloaded Playlist page from local downloads metadata offline.
+    fn hydrate_offline_playlist(&mut self, id: &str) {
+        if !self.downloads.synced {
+            self.load_kept_collections();
+        }
+        let uri = format!("tidal:playlist:{id}");
+        let Some(kept) = self.downloads.collection(&uri).cloned() else {
+            return;
+        };
+        let tracks = self.hydrate_offline_tracks(&kept.tracks);
+        let images = kept
+            .head
+            .image
+            .as_ref()
+            .map(|url| {
+                vec![crate::api::models::Image {
+                    url: url.clone(),
+                    width: None,
+                    height: None,
+                }]
+            })
+            .or_else(|| {
+                tracks
+                    .first()
+                    .and_then(|t| t.album.as_ref())
+                    .filter(|a| !a.images.is_empty())
+                    .map(|a| a.images.clone())
+            })
+            .unwrap_or_default();
+        let total_tracks = kept.tracks.len().max(tracks.len()) as u32;
+        let playlist = Playlist {
+            id: id.to_string(),
+            name: kept.head.name.clone(),
+            uri,
+            images,
+            owner: crate::api::models::Owner {
+                display_name: (!kept.head.subtitle.is_empty()).then(|| kept.head.subtitle.clone()),
+                ..Default::default()
+            },
+            tracks: Some(crate::api::models::TrackCount {
+                total: total_tracks,
+            }),
+            ..Default::default()
+        };
+        let items: Vec<crate::api::models::PlaylistItem> = tracks
+            .into_iter()
+            .map(|track| crate::api::models::PlaylistItem {
+                item: Some(PlayableItem::Track(track)),
+                ..Default::default()
+            })
+            .collect();
+        let page = self.playlist_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
+        if page.playlist.get().is_none() {
+            page.playlist = Loadable::Loaded(playlist);
+            hydrated = true;
+        }
+        if (!page.items.loaded_once || page.items.items.is_empty())
+            && (!items.is_empty() || kept.tracks.is_empty())
+        {
+            let total = items.len() as u32;
+            page.items.restore_cached(items, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Playlist(id.to_string()));
         }
     }
 
@@ -6517,20 +6761,27 @@ impl App {
             ..Default::default()
         };
         let page = self.mix_pages.entry(id.to_string()).or_default();
+        let mut hydrated = false;
         if page.mix.get().is_none() {
             page.mix = Loadable::Loaded(mix);
+            hydrated = true;
         }
         if (!page.tracks.loaded_once || page.tracks.items.is_empty())
             && (!tracks.is_empty() || kept.tracks.is_empty())
         {
             let total = tracks.len() as u32;
             page.tracks.restore_cached(tracks, total, None);
+            hydrated = true;
+        }
+        if hydrated {
+            self.offline_hydrated.insert(Page::Mix(id.to_string()));
         }
     }
 
-    /// Hydrates the open Album or Mix page once the offline list arrives.
+    /// Hydrates the open Playlist, Album, or Mix page once the offline list arrives.
     fn hydrate_offline_current_page(&mut self) {
         match self.page().clone() {
+            Page::Playlist(id) => self.hydrate_offline_playlist(&id),
             Page::Album(id) | Page::AlbumCredits(id) => self.hydrate_offline_album(&id),
             Page::Mix(id) => self.hydrate_offline_mix(&id),
             _ => {}
@@ -7033,6 +7284,26 @@ impl App {
             }
             Page::Uploads => {
                 self.reload_uploads();
+                self.load_upload_folder_items(self.studio.upload_filter, None);
+                return;
+            }
+            Page::Studio => {
+                self.studio.home = Loadable::NotLoaded;
+                self.studio.root_listing = Loadable::NotLoaded;
+                self.ensure_studio();
+                return;
+            }
+            Page::Insights => {
+                self.studio.insights = Loadable::NotLoaded;
+                self.ensure_insights();
+                return;
+            }
+            Page::UploadFolder(id) => {
+                let id = id.clone();
+                self.load_upload_folder_items(
+                    crate::api::tidal::studio::UploadFilter::All,
+                    Some(id),
+                );
                 return;
             }
             Page::Playlists => {
@@ -7113,6 +7384,7 @@ impl App {
         if !self.is_connected() {
             return;
         }
+        self.remote_poll_requested = false;
         self.remote_poll_pending = true;
         self.remote_polled_at = Instant::now();
         self.remote_poll_seq += 1;
@@ -8060,6 +8332,7 @@ impl App {
     pub(crate) fn handle_api(&mut self, response: ApiResponse) {
         match response {
             ApiResponse::Upload(response) => self.handle_upload_response(response),
+            ApiResponse::Studio(response) => self.handle_studio_response(response),
             ApiResponse::Me(result) => match result {
                 Ok(user) => {
                     let due = std::mem::take(&mut self.account_caches_due);
@@ -8521,7 +8794,10 @@ impl App {
                 if stale_write_snapshot {
                     return;
                 }
+                let page_key = Page::Playlist(id.clone());
+                self.offline_refetching.remove(&page_key);
                 if let Ok(playlist) = &mut result {
+                    self.offline_hydrated.remove(&page_key);
                     // A header read over the streaming session lacks what
                     // the Web API gave: the account's own name, and the
                     // library list's public flag, owner name, and cover.
@@ -9162,11 +9438,19 @@ impl App {
                     .fail(friendly_api_error(self.locale, &error)),
             },
             ApiResponse::Mix { id, result } => {
+                let page_key = Page::Mix(id.clone());
+                self.offline_refetching.remove(&page_key);
+                if result.is_ok() {
+                    self.offline_hydrated.remove(&page_key);
+                }
                 if let Some(page) = self.mix_pages.get_mut(&id) {
-                    page.mix = match result {
-                        Ok(mix) => Loadable::Loaded(mix),
-                        Err(error) => Loadable::Failed(friendly_page_error(self.locale, &error)),
-                    };
+                    match result {
+                        Ok(mix) => page.mix = Loadable::Loaded(mix),
+                        Err(error) if !self.offline_hydrated.contains(&page_key) => {
+                            page.mix = Loadable::Failed(friendly_page_error(self.locale, &error));
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             ApiResponse::MixTracks {
@@ -9718,6 +10002,11 @@ impl App {
                 }
             }
             ApiResponse::Album { id, result } => {
+                let page_key = Page::Album(id.clone());
+                self.offline_refetching.remove(&page_key);
+                if result.is_ok() {
+                    self.offline_hydrated.remove(&page_key);
+                }
                 let mut uris = Vec::new();
                 if let Ok(album) = &result
                     && let Some(image) = pick_image(&album.images, 64)
@@ -9741,9 +10030,10 @@ impl App {
                                 });
                             }
                         }
-                        Err(error) => {
+                        Err(error) if !self.offline_hydrated.contains(&page_key) => {
                             page.album = Loadable::Failed(friendly_api_error(self.locale, &error))
                         }
+                        Err(_) => {}
                     }
                 }
                 self.request_contains(uris);
@@ -9944,6 +10234,7 @@ impl App {
     /// counts back from the longest one, so a window hidden meanwhile does
     /// not put a follow-up poll off.
     fn poll_remote_soon(&mut self) {
+        self.remote_poll_requested = true;
         self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(700);
     }
 
@@ -9976,14 +10267,49 @@ impl App {
         self.actions.push(Action::OpenLink(uri));
     }
 
+    /// Whether a `tidaluna://settings/store?installFromURL=...` confirmation
+    /// modal is currently open.
+    pub(crate) fn has_pending_plugin_install(&self) -> bool {
+        self.pending_plugin_install_confirm.is_some()
+    }
+
     /// Hands plugins a `tidaluna://` link from outside (a sign-in redirect,
     /// see [`crate::link::plugin_link`]) as TidaLuna does: the plugins' own
     /// `onOpenUrl` listeners get it, nothing else reads it, and it is never
     /// logged (its query can carry a sign-in code). The window comes forward
     /// so the user lands back in the app. Without Luna the link is dropped.
     pub fn deliver_plugin_link(&mut self, url: String) {
+        if plugins::is_luna_store_install_link(&url) {
+            match plugins::parse_luna_store_install_url(&url) {
+                Some(install_url) => {
+                    if self.settings.plugins.luna_enabled {
+                        self.pending_plugin_install_confirm = Some(install_url);
+                        self.open(Page::Plugins);
+                    } else {
+                        self.toast(gettext(
+                            self.locale,
+                            "Enable TidaLuna plugins in Settings to install plugins",
+                        ));
+                        self.open(Page::Settings);
+                    }
+                }
+                None => {
+                    self.toast_error(gettext(self.locale, "Invalid plugin install link"));
+                }
+            }
+            self.actions.push(Action::ShowWindow);
+            return;
+        }
+        if plugins::is_luna_store_path(&url) && self.settings.plugins.luna_enabled {
+            self.open(Page::Plugins);
+        }
         if let Some(luna) = self.plugins.luna.as_ref() {
             luna.event(crate::luna::LunaEvent::OpenUrl(url));
+        } else if self.settings.plugins.luna_enabled {
+            if self.pending_plugin_links.len() >= 16 {
+                self.pending_plugin_links.remove(0);
+            }
+            self.pending_plugin_links.push(url);
         }
         self.actions.push(Action::ShowWindow);
     }
@@ -10261,6 +10587,14 @@ impl App {
             Page::Profile(id) => self.profiles.contains_key(id),
             _ => true,
         });
+        self.offline_hydrated.retain(|page| match page {
+            Page::Playlist(id) => self.playlist_pages.contains_key(id),
+            Page::Album(id) => self.album_pages.contains_key(id),
+            Page::Mix(id) => self.mix_pages.contains_key(id),
+            _ => false,
+        });
+        self.offline_refetching
+            .retain(|page| self.offline_hydrated.contains(page));
         if self.track_cache.len() > MAX_TRACK_CACHE {
             let playing = self.now_playing().and_then(|now| now.id);
             let overflow = self.track_cache.len() - MAX_TRACK_CACHE;
@@ -12348,20 +12682,13 @@ impl App {
         }
     }
 
-    fn sync_scrobble_love(&self, uri: &str, loved: bool) {
-        if !uri.starts_with("tidal:track:")
-            || !self.settings.lastfm_sync_loved
-            || (!self.settings.lastfm_enabled && !self.settings.listenbrainz_enabled)
-        {
-            return;
-        }
-        let resolved = self
-            .local
+    fn resolve_scrobble_love(&self, uri: &str) -> Option<(Vec<ArtistRef>, String)> {
+        self.local
             .track
             .as_ref()
             .filter(|t| t.uri == uri)
             .map(|t| (t.artists.clone(), t.title.clone()))
-            .or_else(|| self.known_track(uri).map(|t| (t.artists, t.name)))
+            .or_else(|| self.known_item(uri).map(|t| (t.artists, t.name)))
             .or_else(|| {
                 self.library
                     .liked
@@ -12369,8 +12696,17 @@ impl App {
                     .iter()
                     .find(|s| s.track.uri == uri)
                     .map(|s| (s.track.artists.clone(), s.track.name.clone()))
-            });
-        if let Some((artists, title)) = resolved
+            })
+    }
+
+    fn sync_scrobble_love(&self, uri: &str, loved: bool) {
+        if !uri.starts_with("tidal:track:")
+            || !self.settings.lastfm_sync_loved
+            || (!self.settings.lastfm_enabled && !self.settings.listenbrainz_enabled)
+        {
+            return;
+        }
+        if let Some((artists, title)) = self.resolve_scrobble_love(uri)
             && !title.trim().is_empty()
             && !artists.is_empty()
         {
@@ -12431,6 +12767,7 @@ impl App {
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.request_wanted_user_names();
         self.poll_uploads(ctx);
+        self.poll_studio(ctx);
         if self.actions.is_empty() {
             return;
         }
@@ -12966,6 +13303,10 @@ impl App {
             Action::ToggleSaveLater { uri, entry } => self.toggle_save_later(uri, entry),
             Action::LoadSaveLater => self.ensure_save_later(),
             Action::Upload(action) => self.handle_upload_action(action, ctx),
+            Action::OpenEditProfile => self.open_edit_profile(),
+            Action::OpenStudio => self.open(Page::Studio),
+            Action::OpenInsights => self.open(Page::Insights),
+            Action::Studio(action) => self.handle_studio_action(action, ctx),
             Action::CheckUploadArtist => self.check_upload_artist(),
             Action::OpenUploads => {
                 self.home_tab = Some("uploads");
@@ -13758,7 +14099,8 @@ impl App {
             }
             Action::SetOutputDevice(device) => {
                 if device != self.settings.audio_device {
-                    self.settings.audio_device = device;
+                    let previous = std::mem::replace(&mut self.settings.audio_device, device);
+                    self.output_device_changed(previous);
                     self.actions.push(Action::RestartEngine);
                 }
             }
@@ -13875,15 +14217,28 @@ impl App {
                     self.settings_dirty = true;
                     crate::updates::set_channel(channel);
                     // An offer from the old channel no longer applies unless
-                    // it is already downloading or installing.
-                    if matches!(
-                        self.update_download,
-                        crate::updates::DownloadState::Idle
-                            | crate::updates::DownloadState::Failed(_)
+                    // it is currently downloading or installing.
+                    let reset = match std::mem::replace(
+                        &mut self.update_download,
+                        crate::updates::DownloadState::Idle,
                     ) {
+                        crate::updates::DownloadState::Idle
+                        | crate::updates::DownloadState::Failed(_) => true,
+                        crate::updates::DownloadState::Ready(prepared) => {
+                            let _ = std::thread::Builder::new()
+                                .name("update-discard".into())
+                                .spawn(move || prepared.discard());
+                            true
+                        }
+                        other => {
+                            self.update_download = other;
+                            false
+                        }
+                    };
+                    if reset {
                         self.update = None;
-                        self.update_download = crate::updates::DownloadState::Idle;
                         self.last_update_check = None;
+                        self.update_retry_not_before = None;
                     }
                 }
             }
@@ -14519,10 +14874,15 @@ impl App {
                     && self.shelf_pages.get(path).is_none_or(|p| p.get().is_none())
             }
             Page::Profile(id) => self.profiles.get(id).is_none_or(|p| p.get().is_none()),
-            Page::Playlist(id) => self
-                .playlist_pages
-                .get(id)
-                .is_none_or(|p| p.playlist.get().is_none() && !p.items.loaded_once),
+            Page::Playlist(id) => {
+                self.playlist_pages
+                    .get(id)
+                    .is_none_or(|p| p.playlist.get().is_none() && !p.items.loaded_once)
+                    && self
+                        .downloads
+                        .collection(&format!("tidal:playlist:{id}"))
+                        .is_none()
+            }
             Page::Album(id) | Page::AlbumCredits(id) => {
                 self.album_pages
                     .get(id)
@@ -14569,6 +14929,15 @@ impl App {
             Page::SaveForLater => !self.save_later.loaded,
             Page::Purchases => self.purchases.get().is_none(),
             Page::Uploads => !self.uploads.loaded,
+            Page::Studio => self.studio.home.get().is_none() && !self.uploads.loaded,
+            Page::Insights => {
+                self.studio.insights.get().is_none() && self.studio.home.get().is_none()
+            }
+            Page::UploadFolder(id) => self
+                .studio
+                .folder_listings
+                .get(id)
+                .is_none_or(|listing| listing.get().is_none()),
             _ => false,
         }
     }
@@ -15286,7 +15655,9 @@ impl App {
         // A window other windows fully cover draws for nobody: widgets get
         // the drawing budget of a hidden one, while polling, power and
         // playback keep the window's own.
-        let drawing = if crate::occlusion::covered(ctx) {
+        let covered = crate::occlusion::covered(ctx);
+        self.window_unseen = !shown || covered;
+        let drawing = if covered {
             crate::power::Budget::Background
         } else {
             budget
@@ -15313,8 +15684,20 @@ impl App {
                     self.save_state();
                     ack.done();
                 }
-                Event::Resumed => {}
+                Event::Resumed => self.on_system_resumed(),
             }
+        }
+    }
+
+    /// Recovers stale retry timers, media controls, and backend network state
+    /// after the system wakes from sleep/hibernation.
+    fn on_system_resumed(&mut self) {
+        self.library.playlists_retry_at = None;
+        self.update_retry_not_before = None;
+        self.activity.art.retry_after = None;
+        self.media_controls_dirty = true;
+        if self.is_connected() && !self.offline && self.network_reachable {
+            self.backend.network_status(true);
         }
     }
 
@@ -15338,58 +15721,120 @@ impl App {
 
     /// [`Self::next_pass`], with which of them asked for it.
     fn next_pass_why(&self) -> Option<(Duration, &'static str)> {
+        self.next_pass_why_for(self.window_hidden || self.window_unseen)
+    }
+
+    fn next_pass_why_for(&self, unseen: bool) -> Option<(Duration, &'static str)> {
         let playing = self
             .now_playing_shared()
             .filter(|now| now.playing)
-            .map(|now| (next_clock_tick(now.position_ms), "playing"));
+            .map(|now| {
+                if unseen && !self.mac_notch_active() {
+                    (self.background_playback_due(&now), "playing-background")
+                } else {
+                    (next_clock_tick(now.position_ms), "playing")
+                }
+            });
         let pending = self
             .any_play_pending()
             .then_some((Duration::from_millis(120), "pending play"));
         let polling = self
             .is_connected()
-            .then(|| (self.polling_pass_due(), "polling"));
+            .then(|| self.polling_pass_due())
+            .flatten()
+            .map(|due| (due, "polling"));
         [playing, pending, polling]
             .into_iter()
             .flatten()
             .min_by_key(|(due, _)| *due)
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_notch_active(&self) -> bool {
+        self.settings.mac_notch_widget && crate::notch::is_active()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mac_notch_active(&self) -> bool {
+        false
+    }
+
+    /// Next background deadline while playing unseen (minimised, hidden, or
+    /// covered): either the active listening threshold or the periodic session
+    /// refresh, replacing 1 Hz UI clock ticks.
+    fn background_playback_due(&self, now: &NowPlaying) -> Duration {
+        let mut due = (self.last_session_save + SESSION_REFRESH)
+            .saturating_duration_since(Instant::now())
+            + Duration::from_millis(50);
+        let counts_after = crate::history::counts_after(now.duration_ms);
+        match &self.listening {
+            Some(listening) if listening.uri == now.uri => {
+                if !listening.recorded {
+                    let listened = listening.listened
+                        + listening
+                            .playing_since
+                            .map(|since| since.elapsed())
+                            .unwrap_or_default();
+                    let left = counts_after.saturating_sub(listened) + Duration::from_millis(50);
+                    due = due.min(left);
+                }
+            }
+            _ => {
+                due = due.min(counts_after + Duration::from_millis(50));
+            }
+        }
+        due.max(Duration::from_millis(50))
+    }
+
     /// How soon a signed-in window's logic must run again for what `tick`
-    /// does on its own clock: the next playback poll (no sooner than
-    /// `regular_poll_interval` after the last, or the end of a song on
-    /// another device), a recheck asked for, the queue panel's refresh, and
-    /// settings or the session waiting to be saved. Passes ran every
-    /// `connected_repaint_interval` (4 seconds) before, three of four of them
-    /// doing nothing while polls go out every 15.
-    fn polling_pass_due(&self) -> Duration {
+    /// does on its own clock: remote playback/queue polls (skipped when
+    /// playing locally with no pending recheck), retry timers, and settings or
+    /// session saves. Returns `None` when nothing is armed so an idle local
+    /// window sleeps without periodic wakeups.
+    fn polling_pass_due(&self) -> Option<Duration> {
         let now = Instant::now();
         // Just after the moment `tick` checks for, which it compares with
         // `>`, so the pass finds the timer due.
         let after = |at: Instant| at.saturating_duration_since(now) + Duration::from_millis(10);
-        let cadence = self.regular_poll_interval();
-        let mut due = cadence;
-        if !self.offline && !self.remote_poll_pending {
-            let (interval, _) = self.remote_poll_interval();
-            due = due.min(interval.saturating_sub(self.remote_polled_at.elapsed()));
-        }
+        let mut due: Option<Duration> = None;
+        let mut arm = |wait: Duration| {
+            due = Some(due.map_or(wait, |cur| cur.min(wait)));
+        };
+        let local = matches!(self.target(), Target::Local);
         if !self.offline {
-            if let Some(at) = self.remote_recheck_at {
-                due = due.min(after(at));
+            let poll_remote = !local
+                || self.remote_poll_requested
+                || self
+                    .remote_command_at
+                    .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW);
+            if poll_remote && !self.remote_poll_pending {
+                let (interval, _) = self.remote_poll_interval();
+                arm(interval.saturating_sub(self.remote_polled_at.elapsed()));
             }
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue))
+            if let Some(at) = self.remote_recheck_at {
+                arm(after(at));
+            }
+            if !local
+                && (self.show_queue_panel || matches!(self.page(), Page::Queue))
                 && !self.queue.is_loading()
                 && let Some(at) = self.queue_fetched_at
             {
-                due = due.min(after(at + Duration::from_secs(20)));
+                arm(after(at + Duration::from_secs(20)));
+            }
+            if let Some(at) = self.liked_recheck_at {
+                arm(after(at));
+            }
+            if let Some(at) = self.queue_recheck_at {
+                arm(after(at));
             }
         }
         if self.settings_dirty {
-            due = due.min(after(self.last_settings_save + SAVE_DELAY));
+            arm(after(self.last_settings_save + SAVE_DELAY));
         }
         if self.session_dirty {
-            due = due.min(after(self.last_session_save + SAVE_DELAY));
+            arm(after(self.last_session_save + SAVE_DELAY));
         }
-        due.max(Duration::from_millis(20))
+        due.map(|wait| wait.max(Duration::from_millis(20)))
     }
 
     /// How long the headless loop may sleep after this tick: until the next
@@ -15399,7 +15844,8 @@ impl App {
     fn headless_wait(&self) -> fastframe_shell::Headless {
         use fastframe_shell::{HEADLESS_TICK, Headless};
         let wait = self
-            .next_pass()
+            .next_pass_why_for(true)
+            .map(|(due, _)| due)
             .map_or(HEADLESS_SLEEP, |due| due.min(HEADLESS_SLEEP));
         if wait <= HEADLESS_TICK {
             Headless::Wait
@@ -15655,6 +16101,12 @@ impl App {
             crate::ui::show(self, ui);
         }
         self.luna_settings_view();
+        self.show_plugin_install_confirm(ctx);
+        crate::ui::plugin_dom::sync_native_focus(
+            ctx,
+            &self.plugins.luna,
+            crate::ui::widgets::keyboard_driven(ctx),
+        );
         crate::ui::plugin_dom::end_frame(ctx);
         if self.mod_part_names {
             crate::ui::plugin_dom::show_part_names(ctx);
@@ -15743,6 +16195,14 @@ impl App {
     }
 
     fn poll_remote_if_due(&mut self) {
+        if matches!(self.target(), Target::Local)
+            && !self.remote_poll_requested
+            && !self
+                .remote_command_at
+                .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
+        {
+            return;
+        }
         let (interval, song_end) = self.remote_poll_interval();
         let elapsed = self.remote_polled_at.elapsed();
         if self.remote_poll_pending || elapsed < interval {
@@ -16403,6 +16863,7 @@ mod plugins;
 mod radio;
 mod repaint_trace;
 mod save_later;
+mod studio;
 mod uploads;
 
 #[cfg(test)]
@@ -23743,8 +24204,8 @@ mod tests {
         assert_eq!(app.closed(), Closed::Quit, "Quit from the tray wins");
     }
 
-    /// In the tray the app sleeps as long as nothing is due: until the next
-    /// progress update while music plays, and a short tick while a play is
+    /// In the tray the app sleeps as long as nothing is due: no 1 Hz UI clock
+    /// wakeups while a song plays unseen, and a short tick while a play is
     /// pending.
     #[test]
     fn the_tray_sleeps_until_something_is_due() {
@@ -23754,13 +24215,15 @@ mod tests {
 
         app.local.track = Some(crate::player::LocalTrack {
             uri: "tidal:track:a".into(),
+            duration_ms: 180_000,
             ..Default::default()
         });
         app.local.playback = Playback::Playing;
+        app.last_session_save = Instant::now();
         assert_eq!(
             app.headless_wait(),
-            Headless::WaitFor(Duration::from_millis(1030)),
-            "just after the clock's next second"
+            Headless::WaitFor(HEADLESS_SLEEP),
+            "unseen tray playback waits for real background deadlines, not 1 Hz ticks"
         );
     }
 
@@ -25981,6 +26444,7 @@ mod tests {
         app.motion.force(false);
         app.local.track = Some(crate::player::LocalTrack {
             uri: "tidal:track:a".into(),
+            duration_ms: 180_000,
             ..Default::default()
         });
         app.local.playback = Playback::Playing;
@@ -26011,8 +26475,9 @@ mod tests {
         let budget = app.budget;
         let covered = pass(&mut app, 4.0, true).unwrap();
         assert!(
-            covered > Duration::from_millis(40) && covered <= Duration::from_millis(1030),
-            "covered: only the logic's next pass, asked for {covered:?}"
+            covered > Duration::from_secs(2)
+                && covered <= SESSION_REFRESH + Duration::from_millis(100),
+            "covered: waits for background deadline instead of 1 Hz ticks, asked for {covered:?}"
         );
         assert!(crate::theme::unseen(&ctx));
         assert_eq!(app.budget, budget, "polling and power keep their budget");
@@ -26074,6 +26539,7 @@ mod tests {
     #[test]
     fn an_idle_window_wakes_when_the_poll_is_due_not_every_four_seconds() {
         let mut app = headless_app();
+        app.local_ready = false;
         app.auth = AuthStatus::Connected {
             username: "alice".into(),
         };
@@ -33431,6 +33897,703 @@ mod equalizer_tests {
         assert_eq!(app.activity.art.artist_url("art-after-clear"), None);
         assert!(!art_file.exists());
 
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn idle_local_player_skips_remote_and_queue_polling_when_nothing_is_armed() {
+        let mut app = app("idle-local-polling");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.settings_dirty = false;
+        app.session_dirty = false;
+        app.show_queue_panel = true;
+        app.queue_fetched_at = Some(Instant::now() - Duration::from_secs(60));
+        app.remote_polled_at = Instant::now() - Duration::from_secs(60);
+
+        assert!(matches!(app.target(), Target::Local));
+        assert_eq!(app.next_pass(), None, "idle local player must not poll");
+
+        app.poll_remote_if_due();
+        assert!(
+            !app.remote_poll_pending,
+            "local player must skip dead PlaybackState polling"
+        );
+
+        // A dirty setting still arms a wakeup on time.
+        app.settings_dirty = true;
+        app.last_settings_save = Instant::now();
+        let due = app.next_pass().expect("dirty setting wakes to save");
+        assert!(due > SAVE_DELAY && due < SAVE_DELAY + Duration::from_millis(100));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn unseen_playing_window_waits_for_listening_or_session_deadline() {
+        let mut app = app("unseen-playing-deadline");
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "tidal:track:bg".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.last_session_save = Instant::now();
+        app.window_hidden = true;
+        app.listening = Some(Listening {
+            uri: "tidal:track:bg".into(),
+            listened: Duration::from_secs(20),
+            playing_since: Some(Instant::now()),
+            recorded: false,
+        });
+
+        // 10 s remain until the 30 s listening mark (< SESSION_REFRESH).
+        let (due, why) = app.next_pass_why().expect("background deadline armed");
+        assert_eq!(why, "playing-background");
+        assert!(
+            due >= Duration::from_secs(9) && due <= Duration::from_secs(11),
+            "expected ~10s until listening record, got {due:?}"
+        );
+
+        // Once the play is recorded, sleep until SESSION_REFRESH.
+        app.listening.as_mut().unwrap().recorded = true;
+        let (due, why) = app.next_pass_why().expect("session refresh armed");
+        assert_eq!(why, "playing-background");
+        assert!(
+            due >= SESSION_REFRESH - Duration::from_secs(1)
+                && due <= SESSION_REFRESH + Duration::from_millis(100),
+            "expected ~SESSION_REFRESH, got {due:?}"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn media_controls_skip_one_second_ticks_and_wake_on_state_or_seek_changes() {
+        let mut app = app("media-controls-ipc");
+        let started = Instant::now() - Duration::from_secs(2);
+        app.local_ready = true;
+        app.local = LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track: Some(crate::player::LocalTrack {
+                uri: "tidal:track:mc".into(),
+                title: "Song".into(),
+                artists: vec![ArtistRef {
+                    name: "Artist".into(),
+                    ..Default::default()
+                }],
+                album: "Album".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            position_ms: 12_000,
+            position_at: Some(Instant::now()),
+            volume: u16::MAX,
+            ..Default::default()
+        };
+        app.media_controls_dirty = false;
+        app.media_controls_last = Some(MediaSyncSnapshot {
+            has_track: true,
+            playing: true,
+            uri: "tidal:track:mc".into(),
+            title: "Song".into(),
+            artists: vec!["Artist".into()],
+            album: "Album".into(),
+            duration_ms: 180_000,
+            art_url: None,
+            has_art_file: false,
+            position_ms: 10_000,
+            volume_percent: 100,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            last_position_sent: started,
+        });
+
+        assert!(
+            !app.media_controls_need_update(false),
+            "steady 1 Hz playback must not send redundant OS IPC"
+        );
+
+        // A seek marks media controls dirty immediately.
+        let mut sought = app.local.clone();
+        sought.seek_sequence += 1;
+        sought.position_ms = 60_000;
+        app.handle_local(sought);
+        assert!(app.media_controls_dirty);
+        assert!(app.media_controls_need_update(false));
+
+        // A stall transition (loading toggle) also marks media controls dirty.
+        app.media_controls_dirty = false;
+        app.media_controls_last.as_mut().unwrap().position_ms = 58_000;
+        let mut stalled = app.local.clone();
+        stalled.loading = true;
+        app.handle_local(stalled);
+        assert!(app.media_controls_dirty);
+
+        // While paused, a position change still pushes an update.
+        app.media_controls_dirty = false;
+        app.local.playback = Playback::Paused;
+        app.local.position_at = None;
+        app.media_controls_last.as_mut().unwrap().playing = false;
+        app.media_controls_last.as_mut().unwrap().position_ms = 30_000;
+        assert!(app.media_controls_need_update(false));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn scrobble_love_resolves_non_playing_tracks_from_known_item() {
+        let mut app = app("scrobble-love-known-item");
+        app.track_cache.insert(
+            "777".into(),
+            Track {
+                id: Some("777".into()),
+                uri: "tidal:track:777".into(),
+                name: "Cached Song".into(),
+                artists: vec![ArtistRef {
+                    name: "Cached Artist".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let (artists, title) = app
+            .resolve_scrobble_love("tidal:track:777")
+            .expect("non-playing track must resolve via known_item");
+        assert_eq!(title, "Cached Song");
+        assert_eq!(artists[0].name, "Cached Artist");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn player_bar_output_device_switch_preserves_per_device_eq_and_bit_perfect() {
+        let mut app = app("player-bar-output-device");
+        let ctx = egui::Context::default();
+        app.actions.push(Action::SetEqPerDevice(true));
+        app.actions.push(Action::ApplyParametricPreset(1));
+        app.apply_actions(&ctx);
+        let speakers = crate::eq::PARAMETRIC_PRESETS[1].bands();
+
+        app.actions
+            .push(Action::SetOutputDevice(Some("DAC".into())));
+        app.apply_actions(&ctx);
+        app.actions.push(Action::ApplyParametricPreset(4));
+        app.apply_actions(&ctx);
+        app.settings.bit_perfect = true;
+        let dac = crate::eq::PARAMETRIC_PRESETS[4].bands();
+
+        app.actions.push(Action::SetOutputDevice(None));
+        app.apply_actions(&ctx);
+        assert_eq!(app.settings.eq_bands, speakers);
+        assert!(!app.settings.bit_perfect);
+        assert_eq!(app.eq.lock().unwrap().bands, speakers);
+
+        app.actions
+            .push(Action::SetOutputDevice(Some("DAC".into())));
+        app.apply_actions(&ctx);
+        assert_eq!(app.settings.eq_bands, dac);
+        assert!(app.settings.bit_perfect);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn offline_downloaded_playlist_hydrates_and_refetches_when_online() {
+        let mut app = app("offline-playlist-refetch");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.offline = true;
+        app.settings.offline_mode = true;
+        app.network_reachable = false;
+        app.downloads.synced = true;
+        let track = Track {
+            id: Some("101".into()),
+            uri: "tidal:track:101".into(),
+            name: "Offline Track".into(),
+            artists: vec![ArtistRef {
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.downloads
+            .items
+            .push((PlayableItem::Track(track), 1_024));
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:playlist:pl-off".into(),
+                name: "Offline Playlist".into(),
+                subtitle: "Owner".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:album:al-off".into(),
+                name: "Offline Album".into(),
+                subtitle: "Artist".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+        app.downloads.collections.push(KeptCollection {
+            head: CollectionHead {
+                uri: "tidal:mix:mx-off".into(),
+                name: "Offline Mix".into(),
+                subtitle: "Daily".into(),
+                image: None,
+            },
+            tracks: vec!["tidal:track:101".into()],
+            ..Default::default()
+        });
+
+        assert!(
+            !app.offline_blank(&Page::Playlist("pl-off".into())),
+            "downloaded playlist must be openable offline"
+        );
+        app.open(Page::Playlist("pl-off".into()));
+        let pl = &app.playlist_pages["pl-off"];
+        assert_eq!(
+            pl.playlist.get().map(|p| p.name.as_str()),
+            Some("Offline Playlist")
+        );
+        assert_eq!(pl.items.items.len(), 1);
+        assert!(
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+
+        app.ensure_loaded(Page::Album("al-off".into()));
+        app.ensure_loaded(Page::Mix("mx-off".into()));
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+
+        // Returning online must refetch full pages instead of staying on offline stubs,
+        // and must keep `offline_hydrated` armed until an `Ok` response lands so a
+        // transient error does not leave the page stuck on its offline stub forever.
+        app.offline = false;
+        app.settings.offline_mode = false;
+        app.network_reachable = true;
+        let _ = app.backend.take_playlist_requests();
+        let _ = app.backend.take_playlist_item_requests();
+        app.on_network_restored();
+        assert!(
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into())),
+            "offline_hydrated must remain set while refetch is in flight"
+        );
+        assert!(
+            app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        let first_pl_reqs = app.backend.take_playlist_requests();
+        assert!(first_pl_reqs.iter().any(|(id, _)| id == "pl-off"));
+        assert!(
+            app.backend
+                .take_playlist_item_requests()
+                .iter()
+                .any(|(id, offset, _)| id == "pl-off" && *offset == 0)
+        );
+        // Duplicate ensure_loaded while refetch is in flight must not duplicate requests.
+        app.ensure_loaded(Page::Playlist("pl-off".into()));
+        assert!(app.backend.take_playlist_requests().is_empty());
+
+        // Transient error clears in-flight marker, keeps stub visible, and allows retry.
+        let pl_gen = app.playlist_pages["pl-off"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "pl-off".into(),
+            generation: pl_gen,
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert!(
+            app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert_eq!(
+            app.playlist_pages["pl-off"]
+                .playlist
+                .get()
+                .map(|p| p.name.as_str()),
+            Some("Offline Playlist")
+        );
+        app.ensure_loaded(Page::Playlist("pl-off".into()));
+        assert!(
+            app.backend
+                .take_playlist_requests()
+                .iter()
+                .any(|(id, _)| id == "pl-off")
+        );
+        app.handle_api(ApiResponse::Playlist {
+            id: "pl-off".into(),
+            generation: pl_gen,
+            result: Ok(Playlist {
+                id: "pl-off".into(),
+                name: "Online Playlist".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(
+            !app.offline_hydrated
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Playlist("pl-off".into()))
+        );
+
+        app.ensure_loaded(Page::Album("al-off".into()));
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(
+            app.offline_refetching
+                .contains(&Page::Album("al-off".into()))
+        );
+        assert!(!app.album_pages["al-off"].tracks.loaded_once);
+        app.handle_api(ApiResponse::Album {
+            id: "al-off".into(),
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(app.offline_hydrated.contains(&Page::Album("al-off".into())));
+        assert!(
+            !app.offline_refetching
+                .contains(&Page::Album("al-off".into()))
+        );
+        assert_eq!(
+            app.album_pages["al-off"]
+                .album
+                .get()
+                .map(|a| a.name.as_str()),
+            Some("Offline Album")
+        );
+        app.handle_api(ApiResponse::Album {
+            id: "al-off".into(),
+            result: Ok(Album {
+                id: "al-off".into(),
+                name: "Online Album".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(!app.offline_hydrated.contains(&Page::Album("al-off".into())));
+
+        app.ensure_loaded(Page::Mix("mx-off".into()));
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(app.offline_refetching.contains(&Page::Mix("mx-off".into())));
+        assert!(app.mix_pages["mx-off"].tracks.loading);
+        app.handle_api(ApiResponse::Mix {
+            id: "mx-off".into(),
+            result: Err(crate::api::ApiError::Network("timeout".into())),
+        });
+        assert!(app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        assert!(!app.offline_refetching.contains(&Page::Mix("mx-off".into())));
+        assert_eq!(
+            app.mix_pages["mx-off"].mix.get().map(|m| m.name.as_str()),
+            Some("Offline Mix")
+        );
+        app.handle_api(ApiResponse::Mix {
+            id: "mx-off".into(),
+            result: Ok(crate::api::models::Mix {
+                id: "mx-off".into(),
+                name: "Online Mix".into(),
+                uri: "tidal:mix:mx-off".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(!app.offline_hydrated.contains(&Page::Mix("mx-off".into())));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn plugin_links_queue_until_luna_starts_and_drop_when_disabled() {
+        let mut app = app("plugin-link-queue");
+        let ctx = egui::Context::default();
+        app.settings.plugins.luna_enabled = false;
+        app.deliver_plugin_link("tidaluna://auth?code=drop".into());
+        assert!(app.pending_plugin_links.is_empty());
+
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link("tidaluna://auth?code=keep".into());
+        assert_eq!(app.pending_plugin_links, vec!["tidaluna://auth?code=keep"]);
+
+        app.settings.plugins.luna_enabled = false;
+        app.plugins_tick(&ctx);
+        assert!(app.pending_plugin_links.is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn switching_update_channel_discards_ready_update_and_allows_recheck() {
+        use crate::updates::{DownloadState, Installation, Kind, Prepared, Release, UpdateChannel};
+        let mut app = app("update-channel-ready");
+        let ctx = egui::Context::default();
+        app.settings.update_channel = UpdateChannel::Stable;
+        app.update = Some(Release {
+            version: "1.5.9".into(),
+            url: "https://example.invalid/v1.5.9".into(),
+        });
+        app.update_download = DownloadState::Ready(Box::new(Prepared::sample(
+            Installation {
+                executable: PathBuf::from("tidalfast"),
+                kind: Kind::Portable,
+            },
+            "1.5.9",
+        )));
+        app.last_update_check = Some(Instant::now());
+        app.update_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+
+        app.actions
+            .push(Action::SetUpdateChannel(UpdateChannel::Beta));
+        app.apply_actions(&ctx);
+
+        assert!(matches!(app.update_download, DownloadState::Idle));
+        assert!(app.update.is_none());
+        assert!(app.last_update_check.is_none());
+        assert!(app.update_retry_not_before.is_none());
+
+        app.check_for_updates(true);
+        assert!(
+            app.update_checking,
+            "manual update check must work right after channel switch"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn activity_video_rows_queue_and_seed_under_video_uri() {
+        use crate::activity::{ArtLookup, LocalTab};
+        use crate::play_stats::{StatsReport, TopEntry};
+
+        let mut app = app("activity-video-art");
+        app.offline = false;
+        app.activity_fixed_day = None;
+        app.auth = crate::backend::AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.activity.local_tab = LocalTab::Tracks;
+
+        let report = StatsReport {
+            top_tracks_by_plays: vec![
+                TopEntry {
+                    uri: "tidal:video:42".into(),
+                    name: "Clip".into(),
+                    ..Default::default()
+                },
+                TopEntry {
+                    uri: "tidal:track:7".into(),
+                    name: "Song".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.resolve_local_activity_art(&report);
+        assert!(
+            app.activity.art.tracks_in_flight.contains("tidal:video:42"),
+            "video rows must queue under tidal:video:<id>"
+        );
+        assert!(
+            !app.activity.art.tracks_in_flight.contains("42"),
+            "video rows must not strip tidal:video: prefix"
+        );
+        assert!(
+            app.activity.art.tracks_in_flight.contains("7"),
+            "audio track rows keep bare track id keys"
+        );
+
+        app.handle_backend_events(vec![Event::ActivityArt {
+            generation: app.activity.art.generation,
+            tracks: vec![(
+                "tidal:video:42".into(),
+                ArtLookup::Found("https://img/video42.jpg".into()),
+            )],
+            albums: Vec::new(),
+            artists: Vec::new(),
+        }]);
+        assert_eq!(
+            app.activity.art.track_url("tidal:video:42", ""),
+            Some("https://img/video42.jpg")
+        );
+        assert_eq!(app.activity.art.track_url("42", ""), None);
+
+        app.activity.local_tab = LocalTab::Recent;
+        let recent_report = StatsReport {
+            recent: vec![crate::play_stats::RecentListen {
+                track_id: "99".into(),
+                track_name: "Recent Clip".into(),
+                video: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.resolve_local_activity_art(&recent_report);
+        assert!(
+            app.activity.art.tracks_in_flight.contains("tidal:video:99"),
+            "recent video rows must queue under tidal:video:<id>"
+        );
+        assert!(
+            !app.activity.art.tracks_in_flight.contains("99"),
+            "recent video rows must not strip tidal:video: prefix"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn media_controls_artist_matching_shares_normalization_and_subtitle_fallback() {
+        let now_fallback = NowPlaying {
+            local: true,
+            device_name: None,
+            device_kind: None,
+            uri: "tidal:track:77".into(),
+            id: Some("77".into()),
+            title: "Track".into(),
+            artists: vec![ArtistRef {
+                name: "   ".into(),
+                ..Default::default()
+            }],
+            subtitle: "  Daft Punk  ".into(),
+            album_name: "Discovery".into(),
+            album_id: None,
+            art_url: None,
+            art_small: None,
+            duration_ms: 200_000,
+            position_ms: 5_000,
+            playing: true,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 100,
+            can_control: true,
+            can_set_volume: true,
+            resuming: false,
+        };
+        let (_, published_fallback) = build_media_state(&now_fallback, None);
+        assert_eq!(published_fallback, vec!["Daft Punk"]);
+        assert!(media_artists_match(&published_fallback, &now_fallback));
+        assert!(!media_artists_match(&[], &now_fallback));
+
+        let now_trimmed = NowPlaying {
+            artists: vec![
+                ArtistRef {
+                    name: "  Alpha ".into(),
+                    ..Default::default()
+                },
+                ArtistRef {
+                    name: "".into(),
+                    ..Default::default()
+                },
+                ArtistRef {
+                    name: "Beta ".into(),
+                    ..Default::default()
+                },
+            ],
+            subtitle: String::new(),
+            ..now_fallback
+        };
+        let (_, published_trimmed) = build_media_state(&now_trimmed, None);
+        assert_eq!(published_trimmed, vec!["Alpha", "Beta"]);
+        assert!(media_artists_match(&published_trimmed, &now_trimmed));
+        assert!(!media_artists_match(&["Alpha".into()], &now_trimmed));
+        assert!(!media_artists_match(
+            &["Alpha".into(), "Beta".into(), "Gamma".into()],
+            &now_trimmed
+        ));
+    }
+
+    #[test]
+    fn system_resume_clears_retry_timers_marks_media_dirty_and_wakes_online_backend() {
+        let mut app = app("system-resume-recovery");
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.offline = false;
+        app.network_reachable = true;
+        app.library.playlists_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        app.update_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+        app.activity.art.retry_after = Some(Instant::now() + Duration::from_secs(60));
+        app.media_controls_dirty = false;
+        let _ = app.backend.take_network_statuses();
+
+        app.on_system_resumed();
+        assert!(app.library.playlists_retry_at.is_none());
+        assert!(app.update_retry_not_before.is_none());
+        assert!(app.activity.art.retry_after.is_none());
+        assert!(app.media_controls_dirty);
+        assert_eq!(app.backend.take_network_statuses(), vec![true]);
+
+        // Offline mode must not wake the backend with reachable=true.
+        app.offline = true;
+        app.media_controls_dirty = false;
+        app.on_system_resumed();
+        assert!(app.media_controls_dirty);
+        assert!(app.backend.take_network_statuses().is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn luna_store_install_deep_link_requires_confirmation_and_keeps_oauth_callbacks() {
+        let mut app = app("luna-store-install-confirm");
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fplugin%2Fstore"
+                .into(),
+        );
+        assert_eq!(
+            app.pending_plugin_install_confirm.as_deref(),
+            Some("https://example.com/plugin/store")
+        );
+        assert!(app.pending_plugin_links.is_empty());
+        assert_eq!(app.page(), &Page::Plugins);
+
+        // Non-HTTPS URLs must be rejected and never forwarded to plugin OpenUrl.
+        app.pending_plugin_install_confirm = None;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=http%3A%2F%2Fexample.com%2Fevil".into(),
+        );
+        assert!(app.pending_plugin_install_confirm.is_none());
+        assert!(app.pending_plugin_links.is_empty());
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| matches!(t.kind, crate::model::ToastKind::Error))
+        );
+
+        // Disabled Luna opens Settings with guidance and does not stage confirmation.
+        app.settings.plugins.luna_enabled = false;
+        app.deliver_plugin_link(
+            "tidaluna://settings/store?installFromURL=https%3A%2F%2Fexample.com%2Fplugin".into(),
+        );
+        assert!(app.pending_plugin_install_confirm.is_none());
+        assert_eq!(app.page(), &Page::Settings);
+
+        // Regular OAuth/plugin callbacks still queue untouched when Luna is enabled.
+        app.settings.plugins.luna_enabled = true;
+        app.deliver_plugin_link("tidaluna://auth?code=abc123".into());
+        assert_eq!(
+            app.pending_plugin_links,
+            vec!["tidaluna://auth?code=abc123"]
+        );
+
+        // Bare `tidaluna://settings/store` without `installFromURL` opens Plugins
+        // and passes through without triggering an invalid-link error toast.
+        app.toasts.clear();
+        app.pending_plugin_links.clear();
+        app.open(Page::Home);
+        app.deliver_plugin_link("tidaluna://settings/store".into());
+        assert!(!app.has_pending_plugin_install());
+        assert_eq!(app.page(), &Page::Plugins);
+        assert_eq!(app.pending_plugin_links, vec!["tidaluna://settings/store"]);
+        assert!(
+            !app.toasts
+                .iter()
+                .any(|t| matches!(t.kind, crate::model::ToastKind::Error)),
+            "bare store link must not emit an invalid-link error toast"
+        );
         app.backend.shutdown();
     }
 }
