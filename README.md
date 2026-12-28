@@ -38,7 +38,7 @@ It follows the official releases. This branch is based on **1.5.4**.
 
 > [!IMPORTANT]
 > - The downloads, website and trailer linked on this page are the official ones, **without native mods**. This fork has no download yet.
-> - The app's own updater offers official releases. Installing one replaces this fork, and native mods go with it.
+> - Builds of this fork do not update themselves. Installing an official release instead leaves you without native mods.
 > - Please do not report problems with native mods to the official project.
 
 ## Native mods
