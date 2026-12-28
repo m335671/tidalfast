@@ -2,11 +2,11 @@
 
 <img src="packaging/icons/tidalfast.svg" width="112" alt="Tidalfast icon">
 
-# Tidalfast
+# Tidalfast Forked
 
 **A native desktop client for TIDAL. Written in Rust, no browser inside.**
 
-**This is [m335671](https://github.com/m335671)'s fork, with native mods.**
+## [m335671](https://github.com/m335671)'s fork of Tidalfast, with native mods
 
 [![Latest release](https://img.shields.io/github/v/release/CIoudGuy/tidalfast?style=flat-square&label=release&labelColor=000000&color=33ffee)](https://github.com/CIoudGuy/tidalfast/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/CIoudGuy/tidalfast/total?style=flat-square&labelColor=000000&color=33ffee)](https://github.com/CIoudGuy/tidalfast/releases)
